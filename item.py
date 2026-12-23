@@ -1,6 +1,5 @@
 from typing import TYPE_CHECKING
 
-import player
 import util
 from effect import EffectType
 
@@ -153,9 +152,8 @@ class Food(Consumable):
     def use(self, grower: 'player.Player'):
         """
         Handles consuming food items, applying growth effects,
-        and rewarding the creator with experience based on mass/reserve gain.
+        and rewarding the creator with experience based on the base growth.
         """
-        ureg = util.ureg
 
         # 1. Capacity check
         if not grower.can_eat(self.size + self.protein + self.fat):
@@ -164,7 +162,6 @@ class Food(Consumable):
         # 2. Record state before feeding for delta calculations
         mass_before = grower.get_mass()
         height_before = grower.get_height()
-        reserve_before = getattr(grower, '_size_reserve', 0.0)
 
         # Body fat ratio calculation before feeding
         total_fat_before = sum(p.fat_mass for p in grower.body.values() if hasattr(p, 'fat_mass'))
@@ -182,30 +179,24 @@ class Food(Consumable):
             food_of_the_day_discovered = True
 
         # 4. Apply nutrients to the player
-        grower.feed(self.protein, self.size, self.fat, tier=self.tier)
+        growth_gain = grower.feed(self.protein, self.size, self.fat, tier=self.tier)
 
         # 5. Record state after feeding
         mass_after = grower.get_mass()
         height_after = grower.get_height()
-        reserve_after = getattr(grower, '_size_reserve', 0.0)
 
         # Body fat ratio calculation after feeding
         total_fat_after = sum(p.fat_mass for p in grower.body.values() if hasattr(p, 'fat_mass'))
         fat_ratio_after = total_fat_after / mass_after if mass_after > 0 else 0
 
-        # 6. Reward the cook with experience based on actual growth or size reserve increase,
-        # ensuring players do not gain cooking XP from eating their own food.
-        if self.creator_id and self.creator_id != grower.id:
+        # 6. Reward the cook with experience for the base growth only. The tier bonus boosts the
+        # eater's growth, not the cook's pay, and players gain no cooking XP from their own food.
+        if growth_gain > 0 and self.creator_id and self.creator_id != grower.id:
             cook_player = grower.universe.get_player_by_id(self.creator_id)
             if cook_player:
                 cook_data = cook_player.talents.get("cook")
                 if cook_data is not None:
-                    actual_mass_gain = max(0.0, mass_after - mass_before)
-                    reserve_gain = max(0.0, reserve_after - reserve_before)
-                    total_growth_effect = actual_mass_gain + reserve_gain
-
-                    if total_growth_effect > 0:
-                        cook_data.exp = getattr(cook_data, "exp", 0.0) + total_growth_effect
+                    cook_player.add_experience("cook", growth_gain / (1.0 + self.tier))
 
         # 7. Cleanup and basic response preparation
         grower.remove_item(self)
@@ -277,6 +268,8 @@ class Potion(Consumable):
                 power=float(self.tier),
                 creator_id=self.creator_id
             )
+
+        import player
 
         torsos = [part for part in grower.body.values() if isinstance(part, player.Torso)]
         if torsos and self.size > 0:

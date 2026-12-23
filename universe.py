@@ -53,17 +53,18 @@ class Universe:
         # Centralized game rules and coefficients
         self.rules = {
             "metabolic_rate": 1.0,  # Metabolic rate multiplier (e.g., 1.0 is standard, 2.0 is twice as fast)
+            "hoard_growth_rate": 0.5,
             "belly_rubs_stack": False,
 
             # Size Reserve rule configuration with its three options (Default: TALENT_REQUIRED)
             "size_reserve": SizeReserveRule.TALENT_REQUIRED,
 
-            # NEW: Mass validation rule configuration for cache loading
+            # Mass validation rule configuration for cache loading
             "mass_validation_mode": MassValidationMode.BOTH,
 
             # Crafting cost rules
             "cooking_cost": 0.0,
-            "alchemy_cost": 10.0,
+            "alchemy_cost": 0.0,
         }
 
     def get_main_channel(self):
@@ -268,6 +269,7 @@ def save_data():
 
 def load_most_recent_save():
     directory = "./" + save_directory
+    os.makedirs(directory, exist_ok=True)
     files = os.listdir(directory)
     save_files = [f for f in files if f.endswith(".pkl")]
     if not save_files:
@@ -278,6 +280,7 @@ def load_most_recent_save():
     most_recent_save = save_files[0]
     load_data(most_recent_save)
     print("Loaded most recent save")
+    return None
 
 
 def load_data(save_file):

@@ -1173,24 +1173,12 @@ def _load_cache_file() -> dict:
 
 
 async def create_food_by_type(meal_type: str, size_kg: float, tier: int):
-    """
-    Selects a random meal from the local cache.
-
-    AI is used ONLY when a meal matching the requested category
-    exists but is missing required fields.
-
-    If no matching category exists, a random meal from any
-    available category is selected without using AI.
-    """
-
     meal_type = meal_type.lower().strip()
-
-    # Load cache
     cache = {}
 
     if os.path.exists(CACHE_FILE):
         try:
-            with open(CACHE_FILE, 'r', encoding='utf-8') as f:
+            with open(CACHE_FILE, "r", encoding="utf-8") as f:
                 cache = json.load(f)
 
             if not isinstance(cache, dict):
@@ -1199,7 +1187,6 @@ async def create_food_by_type(meal_type: str, size_kg: float, tier: int):
         except (json.JSONDecodeError, IOError):
             cache = {}
 
-    # Collect unique meals, deduplicating by normalized name
     unique_meals = {}
 
     for meal in cache.values():
@@ -1213,7 +1200,6 @@ async def create_food_by_type(meal_type: str, size_kg: float, tier: int):
 
     meals = list(unique_meals.values())
 
-    # If cache is completely empty, add Beef Stew
     if not meals:
         default_meal = {
             "name": "Beef Stew",
@@ -1224,100 +1210,107 @@ async def create_food_by_type(meal_type: str, size_kg: float, tier: int):
             "f": 8.0,
             "e": "🍲",
             "min_mass": 0.0,
-            "max_mass": 5.0
+            "max_mass": 5.0,
         }
 
         cache["beef stew"] = default_meal
 
         try:
-            with open(CACHE_FILE, 'w', encoding='utf-8') as f:
+            with open(CACHE_FILE, "w", encoding="utf-8") as f:
                 json.dump(cache, f, ensure_ascii=False, indent=4)
         except IOError:
             pass
 
         meals = [default_meal]
 
-    # Find meals matching the requested category
+    def _mass_bounds(meal: dict) -> tuple[float, float]:
+        raw_min = meal.get("min_mass")
+        raw_max = meal.get("max_mass")
+        min_m = float(raw_min) if raw_min is not None else float("-inf")
+        max_m = float(raw_max) if raw_max is not None else float("inf")
+        return min_m, max_m
+
+    def _fits_mass(meal: dict) -> bool:
+        min_m, max_m = _mass_bounds(meal)
+        return min_m <= size_kg <= max_m
+
+    def _mass_distance(meal: dict) -> float:
+        min_m, max_m = _mass_bounds(meal)
+        if min_m <= size_kg <= max_m:
+            return 0.0
+        if size_kg < min_m:
+            return min_m - size_kg
+        return size_kg - max_m
+
     matching_meals = [
         meal for meal in meals
-        if str(meal.get("meal_type") or "").lower() == meal_type
+        if str(meal.get("meal_type") or "").lower().strip() == meal_type
     ]
 
-    # If the requested category doesn't exist,
-    # select from all cached meals without using AI
-    if not matching_meals:
-        candidates = meals
+    exact_matching_meals = [
+        meal for meal in matching_meals
+        if ai_engine.is_meal_complete(meal) and _fits_mass(meal)
+    ]
 
-    else:
-        # Prefer complete meals that meet the minimum mass
-        valid_meals = [
-            meal for meal in matching_meals
-            if ai_engine.is_meal_complete(meal)
-               and size_kg >= meal["min_mass"]
-        ]
+    if exact_matching_meals:
+        candidates = exact_matching_meals
 
-        if valid_meals:
-            candidates = valid_meals
+    elif matching_meals:
+        selected_meal = random.choice(matching_meals)
 
+        if not ai_engine.is_meal_complete(selected_meal):
+            meal_name = selected_meal["name"]
+
+            updated_meal = await ai_engine.get_nutrients_from_ai(
+                meal_name,
+                meal_type=meal_type,
+                tier=tier,
+            )
+
+            if updated_meal and ai_engine.is_meal_complete(updated_meal):
+                selected_meal = updated_meal
+
+        if ai_engine.is_meal_complete(selected_meal) and _fits_mass(selected_meal):
+            candidates = [selected_meal]
         else:
-            # There are meals of the requested category,
-            # but none are currently suitable.
-            # Select one and check whether AI can complete it.
-            selected_meal = random.choice(matching_meals)
-
-            if not ai_engine.is_meal_complete(selected_meal):
-                meal_name = selected_meal["name"]
-
-                updated_meal = await ai_engine.get_nutrients_from_ai(
-                    meal_name,
-                    meal_type=meal_type,
-                    tier=tier
-                )
-
-                if updated_meal and ai_engine.is_meal_complete(updated_meal):
-                    selected_meal = updated_meal
-
-            # If the selected meal is now complete and
-            # meets the minimum mass, use it.
-            if (
-                    ai_engine.is_meal_complete(selected_meal)
-                    and size_kg >= selected_meal["min_mass"]
-            ):
-                candidates = [selected_meal]
-
+            mass_only_meals = [
+                meal for meal in meals
+                if ai_engine.is_meal_complete(meal) and _fits_mass(meal)
+            ]
+            if mass_only_meals:
+                candidates = mass_only_meals
             else:
-                # AI failed, or the meal is too large for
-                # the requested portion. Fall back to other
-                # complete meals from the cache.
+                best_distance = min(_mass_distance(meal) for meal in meals)
                 candidates = [
                     meal for meal in meals
-                    if ai_engine.is_meal_complete(meal)
-                       and size_kg >= meal["min_mass"]
+                    if _mass_distance(meal) == best_distance
                 ]
 
-                # If no complete meal meets the minimum mass,
-                # use any complete cached meal.
-                if not candidates:
-                    candidates = [
-                        meal for meal in meals
-                        if ai_engine.is_meal_complete(meal)
-                    ]
+    else:
+        mass_only_meals = [
+            meal for meal in meals
+            if ai_engine.is_meal_complete(meal) and _fits_mass(meal)
+        ]
 
-                # Last resort: use any cached meal.
-                if not candidates:
-                    candidates = meals
+        if mass_only_meals:
+            candidates = mass_only_meals
+        else:
+            best_distance = min(_mass_distance(meal) for meal in meals)
+            candidates = [
+                meal for meal in meals
+                if _mass_distance(meal) == best_distance
+            ]
 
-    # Select a random meal
     selected_meal = random.choice(candidates)
-
     meal_name = selected_meal.get("name", "Standard Ration")
 
     return await create_food_by_name(
         meal_name,
         size_kg,
         tier,
-        meal_type=selected_meal.get("meal_type", meal_type)
+        meal_type=selected_meal.get("meal_type", meal_type),
     )
+
 
 
 class FoodOfTheDay:

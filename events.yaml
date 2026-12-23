@@ -1873,14 +1873,15 @@ hero_event_Alsend_2:
     cook the octopus up for saving their sushi restaurant!
 
 
-    The chef cooks it up, and the city holds a celebration in your honor where you stuff yourself on {dinner} sushi,
+    The chef cooks it up, and the city holds a celebration in your honor where you stuff yourself on {dinner},
     and a few citizens notice you even grew {d_weight} or {size} bigger, cheering as they see their protector grow
     even larger.
   requirements:
     min_size: 2560
     max_size: 10240.0
-  type: "instant_food"
-  name: "Monster octopus sushi"
+  reward:
+    type: "instant_food"
+    name: "Monster octopus sushi"
   author: "Alsend"
 hero_event_Alsend_3:
   event_type: "hero"
