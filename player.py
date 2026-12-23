@@ -510,6 +510,52 @@ class Player:
     def get_muscle_mass(self):
         return sum(part.muscle_mass for part in self.body.values() if isinstance(part, Body))
 
+    def get_strength(self):
+        """
+        Returns effective strength in "kg of muscle" units.
+
+        Strength is driven by muscle mass, boosted by how muscular the body is
+        (muscle fraction of total mass), and mildly reduced when body fat is far
+        from an optimal level.
+        """
+        total_mass = self.get_mass()
+        if total_mass <= 0.0:
+            return 0.0
+
+        muscle_mass = self.get_muscle_mass()
+        if muscle_mass <= 0.0:
+            return 0.0
+
+        fat_mass = self.get_fat_mass()
+
+        # Body composition as fractions of total mass, clamped to [0, 1]
+        # to protect against inconsistent mass data.
+        m_ratio = min(max(muscle_mass / total_mass, 0.0), 1.0)
+        f_ratio = min(max(fat_mass / total_mass, 0.0), 1.0)
+
+        # Muscularity bonus: equals 1.0 at the pivot muscle fraction (50%).
+        # With an exponent above 1 it grows faster than linearly above the
+        # pivot and drops faster below it.
+        pivot_ratio = 0.50
+        pivot_exponent = 1.6
+        ratio_gain = (m_ratio / pivot_ratio) ** pivot_exponent
+
+        # Fat penalty: a Gaussian bell around an "optimal" fat fraction.
+        # The optimum is lower for more muscular bodies
+        # (22% fat at 0% muscle, 12% fat at 100% muscle).
+        optimal_fat_ratio = 0.12 + 0.10 * (1.0 - m_ratio)
+        # A large sigma makes the bell wide, so the penalty grows slowly.
+        fat_sigma = 0.25
+        fat_bell = math.exp(-((f_ratio - optimal_fat_ratio) ** 2) / (2.0 * (fat_sigma ** 2)))
+
+        # Reference fat factor of the pivot body (50% muscle, 15% fat),
+        # used to normalize the result so that body scores about 1.0.
+        ref_opt_fat = 0.12 + 0.10 * (1.0 - pivot_ratio)
+        ref_bell = math.exp(-((0.15 - ref_opt_fat) ** 2) / (2.0 * (fat_sigma ** 2)))
+
+        # the result is muscle mass scaled by the muscularity and fat factors.
+        return muscle_mass * ratio_gain * (fat_bell / ref_bell)
+
     @property
     def stomach_capacity(self) -> float:
         """Calculates the total stomach capacity across all torsos."""
@@ -818,96 +864,94 @@ class Player:
             t.metabolic_chyme += chyme_share
 
     def feed(self, proteins, carbohydrates, fats, chyme=0.0, tier=0):
-        torsos = [part for part in self.body.values() if hasattr(part, 'protein_content')]
-        if not torsos:
-            print("[DEBUG feed] No valid torsos found!")
-            return
+        """
+        Digests food into the stomach and, with the Food Grower talent, into growth.
 
+        proteins, carbohydrates, fats: mass of each macronutrient.
+        chyme: mass added straight to the stomach (e.g. from potions).
+        tier: tier of the food; it boosts the growth gained.
+
+        With the talent, matching amounts of all three macronutrients become growth
+        (or size reserve) and chyme, and the remainder is stored as usual. Food Grower
+        experience equals the mass gained after the tier bonus.
+        """
+        # Imported lazily to avoid a circular import with universe.
         from universe import SizeReserveRule
 
-        # Explicit chyme passed to the function (e.g., from potions) goes directly into the stomach
-        if chyme > 0:
-            num_t = len(torsos)
-            for t in torsos:
-                t.add_chyme(chyme / num_t)
+        # Mass of each macronutrient consumed per unit of growth.
+        ratio_protein, ratio_carbs, ratio_fats = 1.0, 1.1, 0.6
 
-        fg_data = self.talents.get("food_grower")
-        fg_tier = getattr(fg_data, "tier", 0) if fg_data is not None else 0
+        torsos = [part for part in self.body.values() if hasattr(part, "protein_content")]
+        if not torsos:
+            print("[DEBUG feed] No valid torsos found!")
+            return 0.0
 
-        if fg_tier <= 0:
-            num_t = len(torsos)
-            for t in torsos:
-                if proteins > 0:
-                    t.add_proteins(proteins / num_t, tier)
-                if carbohydrates > 0:
-                    t.add_carbs(carbohydrates / num_t, tier)
-                if fats > 0:
-                    t.add_fats(fats / num_t, tier)
-            return
+        def talent_tier(name):
+            return getattr(self.talents.get(name), "tier", 0) or 0
 
-        current_rule = self._universe.rules.get("size_reserve", SizeReserveRule.ENABLED)
+        def add_chyme(amount):
+            if amount <= 0:
+                return
+            for torso in torsos:
+                torso.add_chyme(amount / len(torsos))
 
-        size_reserve_active = False
-        if current_rule == SizeReserveRule.ENABLED:
-            size_reserve_active = True
-        elif current_rule == SizeReserveRule.TALENT_REQUIRED:
-            gs_data = self.talents.get("growth_spurt")
-            has_growth_spurt = gs_data is not None and getattr(gs_data, "tier", 0) > 0
-            size_reserve_active = bool(has_growth_spurt)
+        def add_macros(p, c, f):
+            for torso in torsos:
+                if p > 0:
+                    torso.add_proteins(p / len(torsos), tier)
+                if c > 0:
+                    torso.add_carbs(c / len(torsos), tier)
+                if f > 0:
+                    torso.add_fats(f / len(torsos), tier)
 
-        RATIO_P, RATIO_C, RATIO_F = 1.0, 1.1, 0.6
-        chyme_mass_h = 0.0
+        def size_reserve_active():
+            rule = self._universe.rules.get("size_reserve", SizeReserveRule.ENABLED)
+            if rule == SizeReserveRule.ENABLED:
+                return True
+            if rule == SizeReserveRule.TALENT_REQUIRED:
+                return talent_tier("growth_spurt") > 0
+            return False
 
-        units_p = proteins / RATIO_P if proteins > 0 else 0
-        units_c = carbohydrates / RATIO_C if carbohydrates > 0 else 0
-        units_f = fats / RATIO_F if fats > 0 else 0
-
-        growth_units = min(units_p, units_c, units_f)
-
-        if growth_units > 0:
-            used_p = growth_units * RATIO_P
-            used_c = growth_units * RATIO_C
-            used_f = growth_units * RATIO_F
-
-            consumed_base_mass = used_p + used_c + used_f
-
-            if not size_reserve_active:
-                total_mass_gain = consumed_base_mass * fg_tier * (1.0 + tier)
-                self.apply_proportional_growth(total_mass_gain)
+        def apply_growth(mass_gain):
+            """Stores the gain in the size reserve or grows the body, depending on the world rule."""
+            if not size_reserve_active():
+                self.apply_proportional_growth(mass_gain)
+            elif hasattr(self, "add_size_reserve"):
+                self.add_size_reserve(mass_gain)
+            elif hasattr(self, "size_reserve"):
+                self.size_reserve += mass_gain
             else:
-                reserve_mass_gain = consumed_base_mass * fg_tier * (1.0 + tier)
-                if hasattr(self, 'add_size_reserve'):
-                    self.add_size_reserve(reserve_mass_gain)
-                elif hasattr(self, 'size_reserve'):
-                    self.size_reserve += reserve_mass_gain
-                else:
-                    self._size_reserve = getattr(self, '_size_reserve', 0.0) + reserve_mass_gain
+                self._size_reserve = getattr(self, "_size_reserve", 0.0) + mass_gain
 
-            # This is the mass utilized for growth/reserve, which turns into chyme in the stomach
-            chyme_mass_h = consumed_base_mass
+        add_chyme(chyme)
 
-            proteins -= used_p
-            carbohydrates -= used_c
-            fats -= used_f
+        mass_gain = 0.0
+        food_grower_tier = talent_tier("food_grower")
+        if food_grower_tier > 0:
+            # The scarcest macronutrient limits how much growth is possible.
+            growth_units = min(
+                max(proteins, 0) / ratio_protein,
+                max(carbohydrates, 0) / ratio_carbs,
+                max(fats, 0) / ratio_fats,
+            )
+            if growth_units > 0:
+                used_proteins = growth_units * ratio_protein
+                used_carbs = growth_units * ratio_carbs
+                used_fats = growth_units * ratio_fats
+                consumed_mass = used_proteins + used_carbs + used_fats
 
-            # Track experience for growth talents when feeding triggers growth or reserve gain
-            self.add_experience("food_grower", consumed_base_mass)
+                mass_gain = consumed_mass * food_grower_tier * (1.0 + tier)
+                apply_growth(mass_gain)
+                self.add_experience("food_grower", mass_gain)
 
-        # Add only the mass utilized for growth/reserve into the stomach as chyme
-        if chyme_mass_h > 0:
-            num_t = len(torsos)
-            for t in torsos:
-                t.add_chyme(chyme_mass_h / num_t)
+                # The mass converted into growth also passes through the stomach.
+                add_chyme(consumed_mass)
+                proteins -= used_proteins
+                carbohydrates -= used_carbs
+                fats -= used_fats
 
-        # Remaining unused macronutrients normally go into the stomach as building blocks
-        num_t = len(torsos)
-        for t in torsos:
-            if proteins > 0:
-                t.add_proteins(proteins / num_t, tier)
-            if carbohydrates > 0:
-                t.add_carbs(carbohydrates / num_t, tier)
-            if fats > 0:
-                t.add_fats(fats / num_t, tier)
+        add_macros(proteins, carbohydrates, fats)
+        return mass_gain
 
     def grow_from_troves(self, dt: float):
         # Strict typing check: ensure the talent exists before accessing it
@@ -925,7 +969,7 @@ class Player:
         if troves_kg <= 0 or dt <= 0:
             return
 
-        growth_rate_per_second = 10.0 / (51.0 * 86400.0)
+        growth_rate_per_second = 10.0 / (51.0 * 86400.0) * self.universe.rules.get("hoard_growth_rate", 1.0)
         mass_gain = troves_kg * growth_rate_per_second * dt * tier
 
         if mass_gain <= 0:
