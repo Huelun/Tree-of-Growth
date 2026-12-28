@@ -1,12 +1,16 @@
 from typing import TYPE_CHECKING
 
+import player
 import util
 from effect import EffectType
 
 if TYPE_CHECKING:
     import player
 
-
+def format_berries(amount: float) -> str:
+    amount = float(amount)
+    label = "berry" if abs (amount - 1.0) <= 1e-6 else "berries"
+    return f"{int(amount):,} {label}" if amount.is_integer() else f"{amount:,.2f} {label}"
 class Item:
     def __init__(self, name: str, value: float, emoji: str = "", nsfw: bool = False, creator_id: int | str = None):
         self.name = name
@@ -42,11 +46,7 @@ class Item:
         safe_name = self.name if len(self.name) <= 24 else self.name[:21] + "..."
         name_col = safe_name.ljust(24)
 
-        formatted_price = util.format_quantity(
-            price * util.ureg.kg,
-            player_units,
-            show_alternative=False
-        )
+        formatted_price = format_berries(price)
 
         line2 = f"Price: {formatted_price}"
 
@@ -139,11 +139,7 @@ class Food(Consumable):
             player_units,
             show_alternative=False
         )
-        formatted_price = util.format_quantity(
-            price * util.ureg.kg,
-            player_units,
-            show_alternative=False
-        )
+        formatted_price = format_berries(price)
 
         line2 = f"{tier_col} | Wg: {formatted_mass} | Price: {formatted_price}"
 
@@ -152,8 +148,9 @@ class Food(Consumable):
     def use(self, grower: 'player.Player'):
         """
         Handles consuming food items, applying growth effects,
-        and rewarding the creator with experience based on the base growth.
+        and rewarding the creator with experience based on mass/reserve gain.
         """
+        ureg = util.ureg
 
         # 1. Capacity check
         if not grower.can_eat(self.size + self.protein + self.fat):
@@ -162,6 +159,7 @@ class Food(Consumable):
         # 2. Record state before feeding for delta calculations
         mass_before = grower.get_mass()
         height_before = grower.get_height()
+        reserve_before = getattr(grower, '_size_reserve', 0.0)
 
         # Body fat ratio calculation before feeding
         total_fat_before = sum(p.fat_mass for p in grower.body.values() if hasattr(p, 'fat_mass'))
@@ -179,24 +177,30 @@ class Food(Consumable):
             food_of_the_day_discovered = True
 
         # 4. Apply nutrients to the player
-        growth_gain = grower.feed(self.protein, self.size, self.fat, tier=self.tier)
+        grower.feed(self.protein, self.size, self.fat, tier=self.tier)
 
         # 5. Record state after feeding
         mass_after = grower.get_mass()
         height_after = grower.get_height()
+        reserve_after = getattr(grower, '_size_reserve', 0.0)
 
         # Body fat ratio calculation after feeding
         total_fat_after = sum(p.fat_mass for p in grower.body.values() if hasattr(p, 'fat_mass'))
         fat_ratio_after = total_fat_after / mass_after if mass_after > 0 else 0
 
-        # 6. Reward the cook with experience for the base growth only. The tier bonus boosts the
-        # eater's growth, not the cook's pay, and players gain no cooking XP from their own food.
-        if growth_gain > 0 and self.creator_id and self.creator_id != grower.id:
+        # 6. Reward the cook with experience based on actual growth or size reserve increase,
+        # ensuring players do not gain cooking XP from eating their own food.
+        if self.creator_id and self.creator_id != grower.id:
             cook_player = grower.universe.get_player_by_id(self.creator_id)
             if cook_player:
                 cook_data = cook_player.talents.get("cook")
                 if cook_data is not None:
-                    cook_player.add_experience("cook", growth_gain / (1.0 + self.tier))
+                    actual_mass_gain = max(0.0, mass_after - mass_before)
+                    reserve_gain = max(0.0, reserve_after - reserve_before)
+                    total_growth_effect = actual_mass_gain + reserve_gain
+
+                    if total_growth_effect > 0:
+                        cook_data.exp = getattr(cook_data, "exp", 0.0) + total_growth_effect
 
         # 7. Cleanup and basic response preparation
         grower.remove_item(self)
@@ -222,15 +226,77 @@ class Food(Consumable):
 class Potion(Consumable):
     """Represents magical potions that create Effect objects upon consumption."""
 
+    NEW_POTION_STOMACH_PCT = 0.15          # 15% of total stomach capacity
+    NEW_POTION_DURATION_SECONDS = 86400.0  # 1 day
+
     def __init__(self, name: str, value: float, size: float, tier: int, effects_data: dict, emoji: str = "",
-                 nsfw: bool = False, creator_id: int | str = None, min_portion_pct: float = 0.01):
+                 nsfw: bool = False, creator_id: int | str = None, min_portion_pct: float = 0.01,
+                 stomach_fill_pct: float | None = None, flat_duration: float | None = None):
         super().__init__(name, value, size, tier, emoji, nsfw=nsfw, creator_id=creator_id)
-        self.mass = size
+        self.stomach_fill_pct = stomach_fill_pct
+        self.flat_duration = flat_duration
+        self.mass = 0.0 if self.is_reworked else size
         self.protein = 0.0
         self.fat = 0.0
         # effects_data format: {EffectType.STAMINA_SURGE: duration_in_seconds}
         self.effects_data = effects_data
         self.min_portion_pct = min_portion_pct
+
+    @property
+    def is_reworked(self) -> bool:
+        """True for new weightless potions; False for legacy pickled potions."""
+        return getattr(self, "stomach_fill_pct", None) is not None
+
+    def _use_reworked(self, grower: 'player.Player') -> str:
+        stomach_cap = max(0.0, float(grower.stomach_capacity or 0.0))
+        if stomach_cap <= 0:
+            return "You do not have a stomach to drink this."
+
+        fill_pct = float(getattr(self, "stomach_fill_pct", self.NEW_POTION_STOMACH_PCT))
+        fill_amount = stomach_cap * fill_pct
+        pct_display = fill_pct * 100.0
+
+        # Tiny epsilon avoids rejecting an exact 15% fit due to floating-point rounding
+        if not grower.can_eat(max(0.0, fill_amount - 1e-9 * stomach_cap)):
+            return f"You are too full to drink this. (Requires **{pct_display:g}%** free stomach space.)"
+
+        base_duration = getattr(self, "flat_duration", self.NEW_POTION_DURATION_SECONDS)
+        effect_summaries = []
+
+        for eff_type, template_duration in self.effects_data.items():
+            eff_duration = None if template_duration is None else base_duration
+            status, total_duration = grower.add_stacked_potion_effect(
+                effect_type=eff_type,
+                duration=eff_duration,
+                power=float(self.tier),
+                creator_id=self.creator_id
+            )
+            dur_str = "∞" if total_duration is None else f"{total_duration / 86400.0:.2f}d"
+            if status == "stacked":
+                effect_summaries.append(f"**{eff_type.display_name}** (Tier {self.tier}) stacked — **{dur_str}** left")
+            elif status == "replaced":
+                effect_summaries.append(
+                    f"**{eff_type.display_name}** (Tier {self.tier}) active — **{dur_str}** (lower tier paused)"
+                )
+            elif status == "queued":
+                effect_summaries.append(
+                    f"**{eff_type.display_name}** (Tier {self.tier}) queued behind higher tier — **{dur_str}** queued"
+                )
+            else:
+                effect_summaries.append(f"**{eff_type.display_name}** (Tier {self.tier}) applied — **{dur_str}**")
+
+        torsos = [part for part in grower.body.values() if isinstance(part, player.Torso)]
+        if torsos and fill_amount > 0:
+            for t in torsos:
+                share = fill_amount * (t.stomach_capacity / stomach_cap)
+                if share > 0:
+                    t.add_chyme(share)
+
+        grower.remove_item(self)
+
+        msg_parts = [f"You have drunk {self.full_name_with_article} (filled **{pct_display:g}%** of your stomach)."]
+        msg_parts.extend(effect_summaries)
+        return "\n".join(msg_parts)
 
     def use(self, grower: 'player.Player'):
         """
@@ -238,7 +304,10 @@ class Potion(Consumable):
         generates a growth report if applicable, removes the item from inventory,
         and returns a descriptive string result.
         """
-        # 1. Capacity check
+        if self.is_reworked:
+            return self._use_reworked(grower)
+
+        # --- Legacy potion behavior below (unchanged for existing pickled potions) ---
         if not grower.can_eat(self.size):
             return "You are too full to drink this."
 
@@ -254,22 +323,16 @@ class Potion(Consumable):
 
         m_before = player_mass
         h_before = grower.get_height()
-
         fat_ratio_before = grower.get_fat_ratio()
 
         for eff_type, duration in self.effects_data.items():
             adjusted_duration = duration * scale_factor if duration is not None else None
-
-            # Apply effect without granting immediate XP.
-            # Pass creator_id so XP can be rewarded gradually during physical activities/workouts or digestion.
             grower.add_effect(
                 effect_type=eff_type,
                 duration=adjusted_duration,
                 power=float(self.tier),
                 creator_id=self.creator_id
             )
-
-        import player
 
         torsos = [part for part in grower.body.values() if isinstance(part, player.Torso)]
         if torsos and self.size > 0:
@@ -279,7 +342,6 @@ class Potion(Consumable):
 
         m_after = grower.get_mass()
         h_after = grower.get_height()
-
         fat_ratio_after = grower.get_fat_ratio()
 
         grower.remove_item(self)
@@ -310,6 +372,31 @@ class Potion(Consumable):
         if unit_system is None:
             unit_system = player.UnitSystem.METRIC
 
+        if self.is_reworked:
+            pct_display = (
+                float(
+                    getattr(self, "stomach_fill_pct", self.NEW_POTION_STOMACH_PCT)
+                ) * 100.0
+            )
+            base_duration = getattr(
+                self,
+                "flat_duration",
+                self.NEW_POTION_DURATION_SECONDS
+            )
+            effect_parts = []
+            for key, template_duration in self.effects_data.items():
+                eff_duration = None if template_duration is None else base_duration
+                dur_str = (
+                    "∞" if eff_duration is None else f"{eff_duration / 86400.0:g} day(s)"
+                )
+                effect_parts.append(
+                    f"{key.display_name} (Power: {self.tier}, Duration: {dur_str})"
+                )
+            effect_text = ", ".join(effect_parts)
+            return (super().get_description() +
+                    f"\n**Stomach Fill:** {pct_display:g}%" +
+                    f"\n**Tier:** {self.tier}" +
+                    f"\n**Effects:** {effect_text if effect_text else 'None'}")
         volume_qty = self.size * ureg.liter
         volume_str = util.format_quantity(volume_qty, unit_system)
 
@@ -319,7 +406,7 @@ class Potion(Consumable):
         ])
 
         return (super().get_description() +
-                f"\n**Size:** {volume_str}" +
+                f"\n**Size:** {volume_str} *(Legacy)*" +
                 f"\n**Tier:** {self.tier}" +
                 f"\n**Effects:** {effect_text if effect_text else 'None'}")
 
@@ -328,33 +415,34 @@ class Potion(Consumable):
         name_col = safe_name.ljust(16)
         tier_col = f"T{self.tier}".ljust(3)
 
+        if self.is_reworked:
+            pct_display = float(getattr(self, "stomach_fill_pct", self.NEW_POTION_STOMACH_PCT)) * 100.0
+            return f"{name_col} | {tier_col} | Fill: {pct_display:g}%"
+
         formatted_volume = util.format_quantity(
             self.size * util.ureg.liter,
             player_units,
             show_alternative=False
         )
-
         return f"{name_col} | {tier_col} | Vol: {formatted_volume}"
 
     def get_market_line(self, price: float, player_units="Metric") -> str:
         safe_name = self.name if len(self.name) <= 24 else self.name[:21] + "..."
         name_col = safe_name.ljust(24)
-
         tier_col = f"T{self.tier}"
+        formatted_price = format_berries(price)
+
+        if self.is_reworked:
+            pct_display = float(getattr(self, "stomach_fill_pct", self.NEW_POTION_STOMACH_PCT)) * 100.0
+            line2 = f"{tier_col} | Fill: {pct_display:g}% | Price: {formatted_price}"
+            return f"{name_col}\n{line2}"
 
         formatted_volume = util.format_quantity(
             self.size * util.ureg.liter,
             player_units,
             show_alternative=False
         )
-        formatted_price = util.format_quantity(
-            price * util.ureg.kg,
-            player_units,
-            show_alternative=False
-        )
-
         line2 = f"{tier_col} | Vol: {formatted_volume} | Price: {formatted_price}"
-
         return f"{name_col}\n{line2}"
 
 

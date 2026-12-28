@@ -18,7 +18,8 @@ class Talent:
             description: str = "",
             max_tier: int = 1,
             prerequisites: Optional[List[Union[str, Tuple[str, int]]]] = None,
-            req_type: RequirementType = RequirementType.ALL_OF
+            req_type: RequirementType = RequirementType.ALL_OF,
+            incompatible: Optional[List[str]] = None
     ):
         self.talent_id = talent_id
         self.name = name
@@ -26,6 +27,7 @@ class Talent:
         self.max_tier = max_tier
         self.prerequisites = prerequisites or []
         self.req_type = req_type
+        self.incompatible = incompatible or []
 
 
 class TalentTree:
@@ -38,7 +40,31 @@ class TalentTree:
         """Registers a talent into the global tree definition."""
         self.talents[talent.talent_id] = talent
 
-    def can_unlock(self, player_talents: Dict[str, int], talent_id: str, target_tier: int) -> bool:
+    def get_conflicting_talents(
+        self,
+        player_talents: Dict[str, int],
+        talent_id: str
+    ) -> List[Talent]:
+        """Returns held talents (tier > 0) that are mutually exclusive with talent_id."""
+        if talent_id not in self.talents:
+            return []
+
+        talent = self.talents[talent_id]
+        conflicts = []
+        for other_id, other_tier in player_talents.items():
+            if other_id == talent_id or other_tier <= 0 or other_id not in self.talents:
+                continue
+            other_talent = self.talents[other_id]
+            if other_id in talent.incompatible or talent_id in other_talent.incompatible:
+                conflicts.append(other_talent)
+        return conflicts
+
+    def can_unlock(
+        self,
+        player_talents: Dict[str, int],
+        talent_id: str,
+        target_tier: int
+    ) -> bool:
         if talent_id not in self.talents:
             return False
 
@@ -46,6 +72,9 @@ class TalentTree:
         current_tier = player_talents.get(talent_id, 0)
 
         if target_tier != current_tier + 1 or target_tier > talent.max_tier:
+            return False
+
+        if self.get_conflicting_talents(player_talents, talent_id):
             return False
 
         return self.meets_prerequisites(player_talents, talent_id, target_tier)
@@ -129,15 +158,24 @@ talent_tree.register_talent(Talent(
     talent_id="hoard_grower",
     name="Hoard Grower",
     description="Grow passively from the troves in your hoard",
-    max_tier=3
+    max_tier=3,
+    incompatible=["blessed"]
+))
+# 4. Blessed (Yay new talents -Rico)
+talent_tree.register_talent(Talent(
+    talent_id="blessed",
+    name="Blessed",
+    description="The tree blesses you, gain passive trove and the ability to offer berries to the tree!",
+    max_tier=3,
+    incompatible=["hoard_grower"]
 ))
 
-# 4. Growth Spurt (requires at least tier 1 of either Food Grower or Hoard Grower)
+# 5. Growth Spurt (requires at least tier 1 of either Food Grower or Hoard Grower)
 talent_tree.register_talent(Talent(
     talent_id="growth_spurt",
     name="Growth Spurt",
     description="Hold back your growth only to grow even bigger in an explosive growth spurt",
     max_tier=1,
-    prerequisites=[("food_grower", 1), ("hoard_grower", 1)],
+    prerequisites=[("food_grower", 1), ("hoard_grower", 1), ("blessed", 1)],
     req_type=RequirementType.ONE_OF
 ))

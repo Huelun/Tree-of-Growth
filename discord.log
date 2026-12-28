@@ -1,0 +1,14 @@
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Logged in as The Vanguard Tree of Growth
+[2026-12-25 07:35:05] [INFO    ] discord_bot: discord.py API version: 2.7.1
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Python version: 3.13.14
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Running on: Windows 11 (nt)
+[2026-12-25 07:35:05] [INFO    ] discord_bot: -------------------
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Loaded extension 'clockwork'
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Loaded extension 'fun'
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Loaded extension 'game'
+[2026-12-25 07:35:05] [INFO    ] discord_bot: Loaded extension 'general'
+[2026-12-25 07:35:06] [INFO    ] discord_bot: Loaded extension 'memory'
+[2026-12-25 07:35:06] [INFO    ] discord_bot: Loaded extension 'moderation'
+[2026-12-25 07:35:06] [INFO    ] discord_bot: Loaded extension 'owner'
+[2026-12-25 07:35:06] [INFO    ] discord_bot: Loaded extension 'template'
+[2026-12-25 07:35:22] [INFO    ] discord_bot: Executed berries command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
