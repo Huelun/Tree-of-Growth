@@ -30,12 +30,8 @@ from util import format_quantity
 
 ureg = util.ureg
 
-def format_berries(amount: float) -> str:
-    label = "berry" if math.isclose(amount, 1.0, abs_tol=1e-6) else "berries"
-    return f"{int(amount):,} {label}" if float(amount).is_integer() else f"{amount:,.2f} {label}"
-
 # Load the authors dictionary from the YAML file
-with open("../authors.yaml", "r", encoding="utf-8") as file:
+with open("authors.yaml", "r", encoding="utf-8") as file:
     # Loader=yaml.SafeLoader is standard and secure
     AUTHORS = yaml.load(file, Loader=yaml.SafeLoader)
 
@@ -834,11 +830,12 @@ class BodyRewardView(discord.ui.View):
 
 class ChainGrowthView(discord.ui.View):
     """
-    English: The "Push Your Luck" interactive chain view for the Bigger mini-game.
+    The "Push Your Luck" interactive chain view for the Bigger mini-game.
     Dynamically escalates labels and rolls checks until the player fails or stops.
     """
 
-    def __init__(self, this_player, ctx: Context, original_gain: float, base_chance: float, step: int = 1, boost_power: float = 0.0, decay_factor: float = 0.99):
+    def __init__(self, this_player, ctx: Context, original_gain: float, base_chance: float, step: int = 1,
+                 boost_power: float = 0.0, decay_factor: float = 0.99):
         super().__init__(timeout=30.0)
         self.this_player = this_player
         self.ctx = ctx
@@ -847,7 +844,6 @@ class ChainGrowthView(discord.ui.View):
         self.step = step
         self.boost_power = boost_power
         self.decay_factor = decay_factor
-
 
         # Generate progressively more intense labels based on the current step
         labels = ["Bigger", "Bigger!", "BIGGER!", "🔥 EVEN BIGGER! 🔥", "⚡ UNLIMITED POWAAAAHHHH! ⚡"]
@@ -945,6 +941,7 @@ class ChainGrowthView(discord.ui.View):
             await self.ctx.send(embed=embed)
 
         print(f"[DEBUG CHAIN STEP END] Step {self.step} resolution complete.\n")
+        return None
 
 
 class SizeReserveActions(discord.ui.View):
@@ -995,7 +992,6 @@ class SizeReserveActions(discord.ui.View):
         if original_gain is None or chain_chance is None:
             print("  -> Arguments are None! Triggering raw player.execute_growth()...")
             original_gain, chain_chance, boost_power = self.this_player.execute_growth()
-
             print(f"  -> Post-execution fetch results: gain={original_gain}, chance={chain_chance} boost={boost_power}")
 
         # 3. CAPTURE AFTER STATE
@@ -1038,7 +1034,7 @@ class SizeReserveActions(discord.ui.View):
             )
             print(f"  -> boost_power being passed to ChainGrowthView: {boost_power}")
             chain_view = ChainGrowthView(self.this_player, self.ctx, original_gain, chain_chance, step=1,
-                                         boost_power = boost_power)
+                                         boost_power=boost_power)
 
             msg = await self.ctx.send(embed=embed, view=chain_view)
             chain_view.message = msg
@@ -1128,372 +1124,381 @@ class SizeReserveActions(discord.ui.View):
         self.stop()
 
 
+"""
+Event engine for the bot's activity commands.
+"""
+
+import logging
+import math
+import random
+from dataclasses import dataclass
+
+import discord
+import yaml
+from discord.ext import commands
+
+logger = logging.getLogger(__name__)
+
+EVENTS_FILE = "events.yaml"
+
+# Each metric can be bounded in events.yaml with "min_<metric>" and "max_<metric>".
+RANGE_METRICS = ("size", "fitness", "fitness_pct", "muscle", "muscle_pct", "fat", "fat_pct")
+
+# Penalties rank events only when none of them matches the player exactly.
+VIOLATION_PENALTY = 1.0
+BODY_WHITELIST_PENALTY = 50.0
+BODY_BLACKLIST_PENALTY = 100.0
+RATIO_EPSILON = 1e-9
+TROVES_PER_STRENGTH = 0.005
+
+PORTION_MUSCLE_DIVISOR = 9
+MIN_FILL_STOMACH_KG = 0.001
+
+MEAL_REWARD_TYPES = ("breakfast", "lunch", "dinner", "dessert")
+
+BUFF_POOL = (
+    EffectType.ENERGETIC,
+    EffectType.RAVENOUS,
+    EffectType.INSPIRED_COOKING,
+    EffectType.GOOD_FORTUNE,
+    EffectType.RESTLESS,
+)
+
+# (event key, emoji, default text) for each choice of a "body" reward.
+BODY_REWARD_OPTIONS = (
+    ("option1", "🏃", "You can either take advantage of the adrenaline coursing through you "
+                      "and go on a run for some cardio."),
+    ("option2", "💪", "Or perhaps all the excitement was enough for one day and your already "
+                      "tired muscles could use a rest."),
+    ("option3", "🍨", "But that ice cream does sound pretty tasty."),
+)
+
+
+@dataclass(frozen=True)
+class PlayerProfile:
+    """Snapshot of the player attributes that event requirements can refer to."""
+
+    body_type: str
+    size: float  # base mass; "size" is the name used in events.yaml
+    fitness: float
+    fitness_pct: float
+    muscle: float
+    muscle_pct: float
+    fat: float
+    fat_pct: float
+
+    @classmethod
+    def from_grower(cls, grower) -> "PlayerProfile":
+        size = grower.get_base_mass()
+        muscle = grower.get_muscle_mass()
+        return cls(
+            body_type=str(grower.body_type).lower(),
+            size=size,
+            fitness=grower.fitness,
+            fitness_pct=grower.fitness_ratio,
+            muscle=muscle,
+            muscle_pct=muscle / (size if size > 0 else 1.0),
+            fat=grower.get_fat_mass(),
+            fat_pct=grower.get_fat_ratio(),
+        )
+
+
+@dataclass
+class RewardOutcome:
+    """Text appended to the event description and an optional interactive view."""
+
+    description: str
+    view: discord.ui.View | None = None
+
+
+# ---------------------------------------------------------------------------
+# Event selection
+# ---------------------------------------------------------------------------
+
+def _load_events() -> dict:
+    with open(EVENTS_FILE, "r", encoding="utf-8") as file:
+        return yaml.safe_load(file) or {}
+
+
+def _as_lowercase_set(value) -> set[str]:
+    """Accepts None, a single string or a list from YAML."""
+    if not value:
+        return set()
+    if isinstance(value, str):
+        return {value.lower()}
+    return {str(item).lower() for item in value}
+
+
+def _log_ratio(larger: float, smaller: float) -> float:
+    return math.log2(max(larger, RATIO_EPSILON) / max(smaller, RATIO_EPSILON))
+
+
+def _body_type_penalty(event: dict, requirements: dict, body_type: str) -> float:
+    """Whitelist and blacklist may be declared in "requirements" or directly on the event."""
+    whitelist = _as_lowercase_set(requirements.get("body_whitelist") or event.get("body_whitelist"))
+    blacklist = _as_lowercase_set(requirements.get("body_blacklist") or event.get("body_blacklist"))
+
+    penalty = 0.0
+    if whitelist and body_type not in whitelist:
+        penalty += BODY_WHITELIST_PENALTY
+    if blacklist and body_type in blacklist:
+        penalty += BODY_BLACKLIST_PENALTY
+    return penalty
+
+
+def _range_penalty(requirements: dict, profile: PlayerProfile) -> float:
+    """
+    Each violated bound costs a fixed amount plus the log2 of how many times the player
+    is off the limit, so the size of the miss counts the same at any scale.
+    """
+    penalty = 0.0
+    for metric in RANGE_METRICS:
+        value = getattr(profile, metric)
+        minimum = requirements.get(f"min_{metric}")
+        maximum = requirements.get(f"max_{metric}")
+        if minimum is not None and value < minimum:
+            penalty += VIOLATION_PENALTY + _log_ratio(minimum, value)
+        if maximum is not None and value > maximum:
+            penalty += VIOLATION_PENALTY + _log_ratio(value, maximum)
+    return penalty
+
+
+def _compute_penalty(event: dict, profile: PlayerProfile) -> float:
+    """Returns 0.0 when the player strictly meets every requirement of the event."""
+    requirements = event.get("requirements") or {}
+    return _body_type_penalty(event, requirements, profile.body_type) + _range_penalty(requirements, profile)
+
+
+def _select_event(events: list[dict], profile: PlayerProfile) -> dict:
+    """
+    Picks uniformly among events whose requirements the player strictly meets.
+    Only if there are none, the events closest to the player's profile are used.
+    """
+    penalized = [(_compute_penalty(event, profile), event) for event in events]
+
+    exact = [event for penalty, event in penalized if penalty == 0.0]
+    if exact:
+        return random.choice(exact)
+
+    lowest = min(penalty for penalty, _ in penalized)
+    return random.choice([event for penalty, event in penalized if penalty == lowest])
+
+
+# ---------------------------------------------------------------------------
+# Rewards
+# ---------------------------------------------------------------------------
+
+def _normalize_reward(raw) -> dict:
+    """A reward can be written as a bare type string or as a mapping with a "type" key."""
+    reward = dict(raw) if isinstance(raw, dict) else {"type": raw}
+    reward["type"] = str(reward.get("type", "")).lower().strip()
+    return reward
+
+
+def _default_portion_kg(grower) -> float:
+    return grower.get_muscle_mass() / PORTION_MUSCLE_DIVISOR
+
+
+def _current_food_tier(grower) -> int:
+    return int(math.floor(grower.stomach_content_quality_avg + 1))
+
+
+def _format_measure(grower, quantity) -> str:
+    return util.format_quantity(quantity, grower.units, show_alternative=False)
+
+
+def _format_food_reward(food) -> str:
+    return (
+        f"\n\n### 🍽️ Reward: {food.emoji} {food.name}\n"
+        f"You received **{food.full_name_with_article}** "
+        f"**Tier {food.tier}** and added it to your inventory!"
+    )
+
+async def _reward_body(grower, event, reward, description) -> RewardOutcome:
+    lines = [f"{emoji} {event.get(key) or default}" for key, emoji, default in BODY_REWARD_OPTIONS]
+    return RewardOutcome(
+        description + "\n\n" + "\n".join(lines) + "\n",
+        BodyRewardView(grower, event),
+    )
+
+
+async def _reward_troves(grower, event, reward, description) -> RewardOutcome:
+    if "amount" in reward:
+        amount = float(reward["amount"])
+    else:
+        strength = float(grower.get_strength())
+        amount = strength * TROVES_PER_STRENGTH
+
+    fortune_bonus = sum(effect.power for effect in grower.get_effects(EffectType.GOOD_FORTUNE) or ())
+    amount *= 1.0 + fortune_bonus
+
+    grower.troves += amount
+    display = util.format_quantity(amount * ureg.kg, grower.units)
+    return RewardOutcome(description.format(troves=display, work=display))
+
+
+
+async def _reward_random_meal(grower, event, reward, description) -> RewardOutcome:
+    food = await util.create_food_by_type(
+        meal_type=reward["type"],
+        size_kg=_default_portion_kg(grower),
+        tier=_current_food_tier(grower),
+    )
+    grower.add_item(food)
+    return RewardOutcome(description + _format_food_reward(food))
+
+
+async def _reward_custom_food(grower, event, reward, description) -> RewardOutcome:
+    amount = float(reward["size"]) if "size" in reward else _default_portion_kg(grower)
+    food = await util.create_food_by_name(
+        meal_name=reward.get("name", "Pizza"),
+        size_kg=amount,
+        tier=_current_food_tier(grower),
+    )
+    grower.add_item(food)
+    return RewardOutcome(description + _format_food_reward(food))
+
+
+async def _reward_instant_food(grower, event, reward, description) -> RewardOutcome:
+    if reward.get("fill_stomach", False):
+        amount = max(MIN_FILL_STOMACH_KG, grower.stomach_capacity - grower.stomach_content)
+    elif "size" in reward:
+        amount = float(reward["size"])
+    else:
+        amount = _default_portion_kg(grower)
+
+    food = await util.create_food_by_name(
+        meal_name=reward.get("name"),
+        size_kg=amount,
+        tier=_current_food_tier(grower),
+    )
+
+    mass_before, height_before = grower.get_mass(), grower.get_height()
+    grower.feed(proteins=food.protein, carbohydrates=food.size, fats=food.fat)
+    delta_mass = grower.get_mass() - mass_before
+    delta_height = grower.get_height() - height_before
+
+    return RewardOutcome(description.format(
+        dinner=f"{_format_measure(grower, food.mass * ureg.kg)} of {food.name}",
+        d_weight=_format_measure(grower, delta_mass * ureg.kg),
+        size=_format_measure(grower, delta_height * ureg.cm),
+    ))
+
+
+async def _reward_buff(grower, event, reward, description) -> RewardOutcome:
+    effect_type = random.choice(BUFF_POOL)
+    buff = Effect(effect_type=effect_type, creator_id=None)
+    grower.add_effect(buff)
+    return RewardOutcome(
+        description
+        + f"\n\n### ✨ Reward: Status Buff\n"
+          f"You received a {buff.emoji} **{effect_type.display_name}** effect!"
+    )
+
+
+# Every handler has the signature (grower, event, reward, description) -> RewardOutcome.
+# To add a reward type, write a handler and register it here.
+REWARD_HANDLERS = {
+    "troves": _reward_troves,
+    "work": _reward_troves,
+    "body": _reward_body,
+    "custom_food": _reward_custom_food,
+    "instant_food": _reward_instant_food,
+    "buff": _reward_buff,
+    **{meal_type: _reward_random_meal for meal_type in MEAL_REWARD_TYPES},
+}
+
+
+async def _apply_reward(grower, event: dict, description: str) -> RewardOutcome:
+    if "reward" not in event:
+        return RewardOutcome(description)
+
+    reward = _normalize_reward(event["reward"])
+    handler = REWARD_HANDLERS.get(reward["type"])
+    if handler is None:
+        logger.warning("Event has an unknown reward type: %r", reward["type"])
+        return RewardOutcome(description)
+    return await handler(grower, event, reward, description)
+
+
+# ---------------------------------------------------------------------------
+# Response
+# ---------------------------------------------------------------------------
+
+def _get_author_name(event: dict) -> str | None:
+    author = event.get("author")
+    if isinstance(author, dict):
+        return author.get("name")
+    if isinstance(author, str):
+        return author
+    return None
+
+
+async def _fetch_author_avatar_url(bot, author_name: str) -> str | None:
+    author_id = AUTHORS.get(author_name.lower())
+    if not author_id:
+        return None
+
+    user = bot.get_user(int(author_id))
+    if user is None:
+        try:
+            user = await bot.fetch_user(int(author_id))
+        except discord.NotFound:
+            return None
+    return user.avatar.url if user.avatar else None
+
+
+async def _build_embed(ctx: commands.Context, grower, event: dict, description: str) -> discord.Embed:
+    embed = discord.Embed(
+        title=event.get("title", "An Event Occurs!"),
+        description=event["pages"][0] if "pages" in event else description,
+        color=discord.Color.gold(),
+    )
+
+    author_name = _get_author_name(event)
+    if author_name:
+        embed.set_author(
+            name=f"✨ {author_name}",
+            icon_url=await _fetch_author_avatar_url(ctx.bot, author_name),
+        )
+
+    embed.add_field(name="\u200b", value=util.get_stamina_display(grower, grower.units), inline=False)
+    return embed
+
+
 async def execute_event(ctx: commands.Context, event_type: str):
-    """
-    Core engine to load, filter, and trigger events from YAML with debug logging and scoring fallback.
-    """
-    if not os.path.exists("../events.yaml"):
-        print(f"DEBUG: File 'events.yaml' not found.")
+    """Runs one random event of the given type for the invoking player and sends the result."""
+    try:
+        all_events = _load_events()
+    except FileNotFoundError:
+        logger.error("Events file '%s' not found.", EVENTS_FILE)
         await ctx.send("The book of fate (events.yaml) is missing!", ephemeral=True)
         return
-
-    try:
-        with open("../events.yaml", "r", encoding="utf-8") as f:
-            all_events = yaml.safe_load(f) or {}
-    except Exception as e:
-        print(f"DEBUG: YAML Parse Error: {e}")
-        await ctx.send(f"Error reading fate: {e}", ephemeral=True)
+    except (yaml.YAMLError, OSError, UnicodeDecodeError) as error:
+        logger.exception("Could not read '%s'.", EVENTS_FILE)
+        await ctx.send(f"Error reading fate: {error}", ephemeral=True)
         return
 
-    # 1. PREPARE PLAYER METRICS
     grower = util.get_player_from_ctx(ctx)
-    if grower.workout_cost > grower.stamina:
+    workout_cost = grower.workout_cost
+    if workout_cost > grower.stamina:
         await ctx.send("You don't have enough stamina!", ephemeral=True)
         return
 
-    player_base_mass = grower.get_base_mass()
-    p_fitness = grower.fitness
-    p_muscle = grower.get_muscle_mass()
-    p_fat = grower.get_fat_mass()
-    total_mass = player_base_mass if player_base_mass > 0 else 1.0
-    p_fitness_pct = grower.fitness_ratio
-    p_muscle_pct = (p_muscle / total_mass)
-    p_fat_pct = grower.get_fat_ratio()
-
-    scored_events = []
-
-    for ev_id, ev_data in all_events.items():
-        ev_type = ev_data.get("event_type")
-        if ev_type != event_type and not (event_type == "work" and ev_type == "work"):
-            if ev_type != event_type:
-                continue
-
-        reqs = ev_data.get("requirements") or {}
-        score = 0
-        is_strictly_valid = True
-
-        # --- BODY WHITELIST & BLACKLIST FILTERING ---
-        body_whitelist = reqs.get("body_whitelist") or ev_data.get("body_whitelist")
-        if body_whitelist:
-            if isinstance(body_whitelist, str):
-                body_whitelist = [body_whitelist]
-            if not any(str(grower.body_type).lower() == str(allowed).lower() for allowed in body_whitelist):
-                is_strictly_valid = False
-                score -= 50
-            else:
-                score += 1
-
-        body_blacklist = reqs.get("body_blacklist") or ev_data.get("body_blacklist")
-        if body_blacklist:
-            if isinstance(body_blacklist, str):
-                body_blacklist = [body_blacklist]
-            if any(str(grower.body_type).lower() == str(forbidden).lower() for forbidden in body_blacklist):
-                is_strictly_valid = False
-                score -= 100
-            else:
-                score += 1
-        # -------------------------------------------
-
-        # Min size check (gdy gracz jest za mały)
-        if "min_size" in reqs:
-            min_val = reqs["min_size"]
-            if player_base_mass < min_val:
-                is_strictly_valid = False
-                # Stosunek limitu do masy gracza (np. 2.0 oznacza, że limit jest dwa razy większy)
-                ratio = min_val / max(player_base_mass, 1e-9)
-                # log2(2.0) = 1.0, więc dwukrotne niedomiar daje -1 punkt (minus bo to kara)
-                penalty = math.log2(ratio) if ratio > 1 else 0
-                score -= penalty
-            else:
-                score += 50
-
-        # Max size check (gdy gracz przekracza limit)
-        if "max_size" in reqs:
-            max_val = reqs["max_size"]
-            if player_base_mass > max_val:
-                is_strictly_valid = False
-                # Stosunek masy gracza do limitu (np. 2.0 oznacza, że gracz jest dwa razy większy niż limit)
-                ratio = player_base_mass / max(max_val, 1e-9)
-                # log2(2.0) = 1.0, więc dwukrotne przekroczenie daje dokładnie -1 punkt karze
-                penalty = math.log2(ratio) if ratio > 1 else 0
-                score -= penalty
-            else:
-                score += 50
-
-            # 1. Fitness
-            if "min_fitness_pct" in reqs:
-                if p_fitness_pct < reqs["min_fitness_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_fitness_pct" in reqs:
-                if p_fitness_pct > reqs["max_fitness_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "min_fitness" in reqs:
-                if p_fitness < reqs["min_fitness"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_fitness" in reqs:
-                if p_fitness > reqs["max_fitness"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-
-            # 2. Muscle
-            if "min_muscle_pct" in reqs:
-                if p_muscle_pct < reqs["min_muscle_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_muscle_pct" in reqs:
-                if p_muscle_pct > reqs["max_muscle_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "min_muscle" in reqs:
-                if p_muscle < reqs["min_muscle"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_muscle" in reqs:
-                if p_muscle > reqs["max_muscle"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-
-            # 3. Fat
-            if "min_fat_pct" in reqs:
-                if p_fat_pct < reqs["min_fat_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_fat_pct" in reqs:
-                if p_fat_pct > reqs["max_fat_pct"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "min_fat" in reqs:
-                if p_fat < reqs["min_fat"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-            if "max_fat" in reqs:
-                if p_fat > reqs["max_fat"]:
-                    is_strictly_valid = False
-                else:
-                    score += 1
-
-        scored_events.append({
-            "data": ev_data,
-            "score": score,
-            "strict": is_strictly_valid
-        })
-
-    # 2. FALLBACK RANKING MECHANISM
-    if not scored_events:
+    candidates = [
+        event for event in all_events.values()
+        if isinstance(event, dict) and event.get("event_type") == event_type
+    ]
+    if not candidates:
         await ctx.send("Nothing happens.")
         return
 
-    strict_matches = [item for item in scored_events if item["strict"]]
+    event = _select_event(candidates, PlayerProfile.from_grower(grower))
+    grower.stamina -= workout_cost
 
-    if strict_matches:
-        max_score = max(item["score"] for item in strict_matches)
-        best_candidates = [item["data"] for item in strict_matches if item["score"] == max_score]
-    else:
-        max_score = max(item["score"] for item in scored_events)
-        best_candidates = [item["data"] for item in scored_events if item["score"] == max_score]
-
-    # 3. EXECUTION
-    grower.stamina -= grower.workout_cost
-    selected = random.choice(best_candidates)
-
-    # 4. APPLY REWARD
-    description = selected.get("description", "...")
-    view = None
-
-    if "reward" in selected:
-        reward_data = selected["reward"]
-
-        if isinstance(reward_data, dict):
-            r_type = reward_data.get("type", "").lower().strip()
-        else:
-            r_type = str(reward_data).lower().strip()
-
-        if r_type in ["troves", "work"]:
-            if isinstance(reward_data, dict) and "amount" in reward_data:
-                calculated_reward = float(reward_data["amount"])
-            else:
-                calculated_reward = grower.get_muscle_mass() * 0.01
-
-            fortune_effects = grower.get_effects(EffectType.GOOD_FORTUNE)
-            if fortune_effects:
-                fortune_bonus = sum(e.power for e in fortune_effects)
-                calculated_reward *= (1.0 + fortune_bonus)
-
-            grower.troves += calculated_reward
-            reward_display = f"{util.format_quantity(calculated_reward * ureg.kg, grower.units)}"
-            description = description.format(troves=reward_display, work=reward_display)
-
-        elif r_type == "body":
-            options_txt = "\n\n"
-            if selected.get("option1", "") == "":
-                options_txt += "🏃 You can either take advantage of the adrenaline coursing through you and go on a " \
-                               "run for some cardio.\n "
-            else:
-                options_txt += f"🏃 {selected['option1']}\n"
-
-            if selected.get("option2", "") == "":
-                options_txt += "💪 Or perhaps all the excitement was enough for one day and your already tired " \
-                               "muscles could use a rest.\n "
-            else:
-                options_txt += f"💪 {selected['option2']}\n"
-
-            if selected.get("option3", "") == "":
-                options_txt += "🍨 But that ice cream does sound pretty tasty.\n"
-            else:
-                options_txt += f"🍨 {selected['option3']}\n"
-
-            description += options_txt
-            view = BodyRewardView(grower, selected)
-
-        elif r_type in ["breakfast", "lunch", "dinner", "dessert"]:
-            amount = grower.get_muscle_mass() / 9
-            current_tier = int(math.floor(grower.stomach_content_quality_avg + 1))
-
-            reward_food = await util.create_food_by_type(
-                meal_type=r_type,
-                size_kg=amount,
-                tier=current_tier
-            )
-            grower.add_item(reward_food)
-            meal_txt = (
-                f"\n\n### 🍽️ Reward: {reward_food.emoji} {reward_food.name}\n"
-                f"You received **{reward_food.full_name_with_article}** "
-                f"**Tier {reward_food.tier}** and added it to your inventory!"
-            )
-            description += meal_txt
-
-        elif r_type == "instant_food":
-            meal_name = reward_data.get("name")
-            fill_stomach = reward_data.get("fill_stomach", False)
-            if fill_stomach:
-                stomach_free_space = grower.stomach_capacity - grower.stomach_content
-                amount = max(0.001, stomach_free_space)
-            elif "size" in reward_data:
-                amount = float(reward_data["size"])
-            else:
-                amount = grower.get_muscle_mass() / 9
-
-            current_tier = int(math.floor(grower.stomach_content_quality_avg + 1))
-            reward_food = await util.create_food_by_name(
-                meal_name=meal_name,
-                size_kg=amount,
-                tier=current_tier
-            )
-            mass_before = grower.get_mass()
-            height_before = grower.get_height()
-            grower.feed(
-                proteins=reward_food.protein,
-                carbohydrates=reward_food.size,
-                fats=reward_food.fat
-            )
-            mass_after = grower.get_mass()
-            height_after = grower.get_height()
-            delta_mass = mass_after - mass_before
-            delta_height = height_after - height_before
-            food_weight_str = util.format_quantity(reward_food.size * ureg.kg, grower.units, show_alternative=False)
-            dinner_display = f"{food_weight_str} of {reward_food.name}"
-            weight_display = f"{util.format_quantity(delta_mass * ureg.kg, grower.units, show_alternative=False)}"
-            height_display = f"{util.format_quantity(delta_height * ureg.cm, grower.units, show_alternative=False)}"
-            description = description.format(
-                dinner=dinner_display,
-                d_weight=weight_display,
-                size=height_display
-            )
-
-        elif r_type == "custom_food":
-            forced_name = reward_data.get("name", "Pizza")
-            if isinstance(reward_data, dict) and "size" in reward_data:
-                amount = float(reward_data["size"])
-            else:
-                amount = grower.get_muscle_mass() / 9
-
-            current_tier = int(math.floor(grower.stomach_content_quality_avg + 1))
-            reward_food = await util.create_food_by_name(
-                meal_name=forced_name,
-                size_kg=amount,
-                tier=current_tier,
-            )
-            grower.add_item(reward_food)
-            meal_txt = (
-                f"\n\n### 🍽️ Reward: {reward_food.emoji} {reward_food.name}\n"
-                f"You received **{reward_food.full_name_with_article}** "
-                f"**Tier {reward_food.tier}** and added it to your inventory!"
-            )
-            description += meal_txt
-
-        elif r_type == "buff":
-            if isinstance(reward_data, dict):
-                available_buffs = [
-                    EffectType.ENERGETIC,
-                    EffectType.RAVENOUS,
-                    EffectType.INSPIRED_COOKING,
-                    EffectType.GOOD_FORTUNE,
-                    EffectType.RESTLESS
-                ]
-                chosen_effect_type = random.choice(available_buffs)
-                new_buff = Effect(effect_type=chosen_effect_type, creator_id=None)
-                grower.add_effect(new_buff)
-                buff_txt = (
-                    f"\n\n### ✨ Reward: Status Buff\n"
-                    f"You received a {new_buff.emoji} **{chosen_effect_type.display_name}** effect!"
-                )
-                description += buff_txt
-
-    # 5. DISPATCH RESPONSE
-    embed = discord.Embed(
-        title=selected.get("title", "An Event Occurs!"),
-        description=description,
-        color=discord.Color.gold()
-    )
-
-    if "pages" in selected:
-        embed.description = selected["pages"][0]
-
-    # --- ADDING THE AUTHOR WITH AVATAR ---
-    author_data = selected.get("author")
-    if author_data:
-        if isinstance(author_data, dict):
-            author_name = author_data.get("name")
-        elif isinstance(author_data, str):
-            author_name = author_data
-        else:
-            author_name = None
-
-        if author_name:
-            author_id = AUTHORS.get(author_name.lower())
-            author_avatar_url = None
-
-            if author_id:
-                author_user = ctx.bot.get_user(int(author_id))
-                if not author_user:
-                    try:
-                        author_user = await ctx.bot.fetch_user(int(author_id))
-                    except discord.NotFound:
-                        author_user = None
-
-                if author_user and author_user.avatar:
-                    author_avatar_url = author_user.avatar.url
-
-            embed.set_author(name=f"✨ {author_name}", icon_url=author_avatar_url)
-
-    stamina_display = util.get_stamina_display(grower, grower.units)
-    embed.add_field(name="\u200b", value=stamina_display, inline=False)
-
-    await ctx.send(embed=embed, view=view)
+    outcome = await _apply_reward(grower, event, event.get("description", "..."))
+    embed = await _build_embed(ctx, grower, event, outcome.description)
+    await ctx.send(embed=embed, view=outcome.view)
 
 
 async def process_workout(this_player: player.Player, exercise: str, workout_type: str = "strength",
@@ -1855,6 +1860,13 @@ class WorkoutInterface(discord.ui.View):
 
         await interaction.edit_original_response(embed=embed, view=self)
 
+        if self.selected_type == "strength" and self.player.bodybuilder_tier() > 0:
+            flex_view = BodybuilderFlexView(self.player, float(raw_muscle_gain or 0.0))
+            await interaction.followup.send(
+                "**Flex Opportunity!** Hit a pose and grow!",
+                view=flex_view
+            )
+
 
 class BodyTypeSelect(discord.ui.Select):
     """Dropdown selection menu for choosing a target body type."""
@@ -1936,7 +1948,8 @@ class BlessedClaimView(discord.ui.View):
 
     def build_embed(self, status_note: str | None = None) -> discord.Embed:
         units = self.player.units
-        tier = self.player.blessed_tier()
+        tier = self.player.bodybuilder_tier()
+        fans = self.player.get_bodybuilder_fans()
         pending = self.player.get_pending_blessed_troves()
         daily_rate = self.player.get_blessed_daily_trove_rate()
         cap = self.player.get_blessed_storage_cap()
@@ -1958,7 +1971,7 @@ class BlessedClaimView(discord.ui.View):
             lines.append("")
         elif pending <= 0:
             lines.append(
-                "No troves are ready to claim yet. Check back as the Tree blesses you."
+                "No troves are ready to claim yet. Keep growing those muscles to increase your fanbase!"
             )
             lines.append("")
 
@@ -1972,7 +1985,8 @@ class BlessedClaimView(discord.ui.View):
             unclaimed_line = f"**Unclaimed Troves:** {pending_fmt}"
 
         lines.extend([
-            f"**Blessed Tier:** {tier}",
+            f"**Bodybuilder Tier:** {tier}",
+            f"**Fans:** {fans:,}",
             unclaimed_line,
             f"**Daily Rate:** {daily_fmt} / day",
             f"**Current Hoard:** {hoard_fmt}",
@@ -1986,15 +2000,15 @@ class BlessedClaimView(discord.ui.View):
             color = 0x95A5A6
 
         return discord.Embed(
-            title="Tree's Blessing",
+            title="Bodybuilder Fan Club",
             description="\n".join(lines),
             color=color
         )
 
-    @discord.ui.button(label="Claim Troves", style=discord.ButtonStyle.green, emoji="💰")
+    @discord.ui.button(label="Claim Troves", style=discord.ButtonStyle.green,)
     async def claim_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.player_id:
-            await interaction.response.send_message("This isn't your blessing menu!", ephemeral=True)
+            await interaction.response.send_message("This isn't your fan menu!", ephemeral=True)
             return
 
         claimed = self.player.claim_pending_blessed_troves()
@@ -2002,25 +2016,26 @@ class BlessedClaimView(discord.ui.View):
 
         if claimed <= 0:
             await interaction.response.edit_message(
-                embed=self.build_embed(status_note="ℹ️ There are no unclaimed troves right now."),
+                embed=self.build_embed(status_note="ℹThere are no unclaimed troves right now."),
                 view=self
             )
             return
 
         claimed_fmt = util.format_quantity(claimed * ureg.kg, self.player.units)
         await interaction.response.edit_message(
-            embed=self.build_embed(status_note=f"✅ Claimed **{claimed_fmt}** into your hoard!"),
+            embed=self.build_embed(status_note=f"Claimed **{claimed_fmt}** into your hoard!"),
             view=self
         )
 
     @discord.ui.button(label="Refresh", style=discord.ButtonStyle.secondary, emoji="🔄")
     async def refresh_button(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.player_id:
-            await interaction.response.send_message("This isn't your blessing menu!", ephemeral=True)
+            await interaction.response.send_message("This isn't your fan menu!", ephemeral=True)
             return
 
         self.refresh_buttons()
         await interaction.response.edit_message(embed=self.build_embed(), view=self)
+
 
 class TalentConfirmView(discord.ui.View):
     def __init__(self, player, talent_tree, talent_id: str, target_tier: int, menu_view):
@@ -2043,24 +2058,18 @@ class TalentConfirmView(discord.ui.View):
 
         if self.target_tier != current_tier + 1 or self.target_tier > self.talent.max_tier:
             await interaction.response.edit_message(
-                content="❌ This talent tier is no longer valid.", embed=None,
-                view=None
+                content="❌ This talent tier is no longer valid.", embed=None, view=None
             )
             return
 
         if self.player.talent_points < 1:
             await interaction.response.edit_message(
-                content="❌ You do not have enough Talent Points.",
-                embed=None, view=None
+                content="❌ You do not have enough Talent Points.", embed=None, view=None
             )
             return
 
-        player_tiers = {tid: (p.tier if p else 0) for tid, p in
-            self.player.talents.items()}
-        conflicts = self.talent_tree.get_conflicting_talents(
-            player_tiers,
-            self.talent_id
-        )
+        player_tiers = {tid: (p.tier if p else 0) for tid, p in self.player.talents.items()}
+        conflicts = self.talent_tree.get_conflicting_talents(player_tiers, self.talent_id)
         if conflicts:
             conflict_names = ", ".join(t.name for t in conflicts)
             await interaction.response.edit_message(
@@ -2078,18 +2087,13 @@ class TalentConfirmView(discord.ui.View):
 
         if not can_unlock:
             await interaction.response.edit_message(
-                content="❌ You no longer meet the prerequisites for this talent.",
-                embed=None,
-                view=None
+                content="❌ You no longer meet the prerequisites for this talent.", embed=None, view=None
             )
             return
 
         self.player.talent_points -= 1
         if self.talent_id not in self.player.talents:
-            self.player.talents[self.talent_id] = player.PlayerTalentProgress(
-                tier=self.target_tier,
-                exp=0
-            )
+            self.player.talents[self.talent_id] = player.PlayerTalentProgress(tier=self.target_tier, exp=0)
         else:
             self.player.talents[self.talent_id].tier = self.target_tier
 
@@ -2340,17 +2344,11 @@ class TalentSelectDropdown(discord.ui.Select):
         next_tier = current_tier + 1
 
         if current_tier >= talent.max_tier:
-            await interaction.response.send_message(
-                f"**{talent.name}** is already at maximum tier!"
-            )
+            await interaction.response.send_message(f"**{talent.name}** is already at maximum tier!")
             return
 
-        player_tiers = {tid: (p.tier if p else 0) for tid, p in
-            self.player.talents.items()}
-        conflicts = self.talent_tree.get_conflicting_talents(
-            player_tiers,
-            talent_id
-        )
+        player_tiers = {tid: (p.tier if p else 0) for tid, p in self.player.talents.items()}
+        conflicts = self.talent_tree.get_conflicting_talents(player_tiers, talent_id)
         if conflicts:
             conflict_names = ", ".join(t.name for t in conflicts)
             await interaction.response.send_message(
@@ -2359,6 +2357,7 @@ class TalentSelectDropdown(discord.ui.Select):
                 ephemeral=True
             )
             return
+
         if self.player.talent_points < 1:
             await interaction.response.send_message("You do not have enough Talent Points!")
             return
@@ -2503,7 +2502,7 @@ class ConfirmResetView(discord.ui.View):
             description=(
                 f"**{self.target_member.display_name}** ({self.target_member.mention}) "
                 f"has been completely wiped to base stats.\n"
-                f"**Mass:** {base_mass} | **Troves:** 0 | **Berries:** 0 | "
+                f"**Mass:** {base_mass} | **Troves:** 0 | "
                 f"**Inventory:** Empty | **Talent Points:** {self.target_player.talent_points}"
             ),
             color=0x00FF00
@@ -2533,6 +2532,7 @@ class ConfirmResetView(discord.ui.View):
             except Exception:
                 pass
 
+
 class ConfirmBuyView(discord.ui.View):
     def __init__(self, interaction: discord.Interaction, buyer, offer, market):
         super().__init__(timeout=60)  # View expires after 60 seconds
@@ -2543,44 +2543,30 @@ class ConfirmBuyView(discord.ui.View):
         self.value = None
 
     @discord.ui.button(label="Confirm Purchase", style=discord.ButtonStyle.green)
-    async def confirm(
-        self,
-        interaction: discord.Interaction,
-        button: discord.ui.Button
-    ):
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
         # Ensure only the original buyer can click the button
         if interaction.user.id != self.original_interaction.user.id:
-            await interaction.response.send_message(
-                "This is not your transaction!",
-                ephemeral=True
-            )
+            await interaction.response.send_message("This is not your transaction!", ephemeral=True)
             return
 
         # Double check if the offer still exists in the market
         if self.offer not in self.market.offers:
-            await interaction.response.edit_message(
-                content="This offer is no longer available!",
-                view=None,
-                embed=None
-            )
+            await interaction.response.edit_message(content="This offer is no longer available!", view=None, embed=None)
             return
 
-        # Check buyer berries again just in case
-        buyer_berries = getattr(self.buyer, "berries", 0.0)
-        if buyer_berries < self.offer.price:
-            await interaction.response.edit_message(
-                content="You no longer have enough berries to buy this item!",
-                view=None,
-                embed=None
-            )
+        # Check buyer troves again just in case
+        buyer_troves = getattr(self.buyer, "troves", 0.0)
+        if buyer_troves < self.offer.price:
+            await interaction.response.edit_message(content="You no longer have enough troves to buy this item!",
+                                                    view=None, embed=None)
             return
 
         # --- EXECUTE PURCHASE ---
-        self.buyer.berries = buyer_berries - self.offer.price
+        self.buyer.troves -= self.offer.price
 
         seller = util.get_player_from_id(interaction, self.offer.seller_id)
         if seller is not None:
-            seller.berries = getattr(seller, "berries", 0.0) + self.offer.price
+            seller.troves = getattr(seller, "troves", 0.0) + self.offer.price
 
         buyer_inventory = self.buyer.inventory
         buyer_inventory.append(self.offer.item)
@@ -2593,7 +2579,7 @@ class ConfirmBuyView(discord.ui.View):
         embed = discord.Embed(
             title="Market Purchase",
             description=f"**{interaction.user.display_name}** successfully purchased **{self.offer.item.name}** "
-                        f"from {seller_mention} for **{format_berries(self.offer.price)}**!",
+                        f"from {seller_mention} for **{format_quantity(self.offer.price * ureg.kg, self.buyer.units)}**!",
             color=0x00FF00
         )
 
@@ -2771,70 +2757,11 @@ class BrewPotionSelect(discord.ui.Select):
         super().__init__(placeholder="Choose a potion to brew...", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction):
-        if str(interaction.user.id) != str(self.grower.id):
-            await interaction.response.send_message(
-                "This isn't your brewing menu!",
-                ephemeral=True
-            )
-            return
-
         selected_key = self.values[0]
         potion_template = self.potions_dict[selected_key]
 
-        berry_cost = 1.0
-        player_berries = max(0.0, float(getattr(self.grower, "berries", 0.0) or 0.0))
-        if player_berries < berry_cost:
-            await interaction.response.send_message(
-                f"You don't have enough berries! Required: **{format_berries(berry_cost)}**, "
-                f"available: **{format_berries(player_berries)}**.",
-                ephemeral=True
-            )
-            return
-
-        current_stamina = self.grower.stamina
-        stamina_bar = self.grower.workout_cost
-        if current_stamina < stamina_bar:
-            await interaction.response.send_message(
-                "You don't have enough stamina to brew this potion!",
-                ephemeral=True
-            )
-            return
-
-        self.grower.berries = player_berries - berry_cost
-        self.grower.stamina -= stamina_bar
-
-        alchemist_progress = self.grower.talents.get("alchemist")
-        alchemist_tier = (
-            alchemist_progress.tier if (
-                        alchemist_progress and alchemist_progress.tier > 0) else 1
-        )
-
-        new_potion = Potion(
-            name=potion_template.name,
-            value=potion_template.value,
-            size=0.0,
-            tier=alchemist_tier,
-            effects_data=potion_template.effects_data,
-            emoji=potion_template.emoji,
-            nsfw=potion_template.nsfw,
-            creator_id=self.grower.id,
-            stomach_fill_pct=Potion.NEW_POTION_STOMACH_PCT,
-            flat_duration=Potion.NEW_POTION_DURATION_SECONDS,
-        )
-
-        self.grower.add_item(new_potion)
-
-        embed = discord.Embed(
-            title=f"{new_potion.emoji} {new_potion.name}",
-            description=(
-                f"You have brewed {new_potion.full_name_with_article} **Tier {new_potion.tier}** "
-                f"(Stomach Fill: **15%** | Duration: **1 day**) "
-                f"and added it to your inventory!\n"
-                f"Cost: **{format_berries(berry_cost)}** & 1 stamina bar."
-            ),
-            color=0x00FF00
-        )
-        await interaction.response.send_message(embed=embed, ephemeral=False)
+        modal = BrewPotionModal(self.grower, potion_template, self.unit_system)
+        await interaction.response.send_modal(modal)
 
 
 class BrewPotionView(discord.ui.View):
@@ -3006,6 +2933,52 @@ class SplitConfirmView(discord.ui.View):
         )
         self.stop()
 
+class BodybuilderFlexView(discord.ui.View):
+    """Interactive flex event triggered after workouts for Bodybuilder players."""
+
+    def __init__(self, grower: player.Player, workout_muscle_gain: float):
+        super().__init__(timeout=60)
+        self.grower = grower
+        self.workout_muscle_gain = workout_muscle_gain
+        self.used = False
+
+    @discord.ui.button(label="Flex Muscles", style=discord.ButtonStyle.success)
+    async def flex_button(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if interaction.user.id != self.grower.id:
+            await interaction.response.send_message("This flex event isn't yours!", ephemeral=True)
+            return
+        if self.used:
+            await interaction.response.send_message("You already flexed for this workout.", ephemeral=True)
+            return
+
+        self.used = True
+        button.disabled = True
+        self.stop()
+
+        mass_before = self.grower.get_mass()
+        height_before = self.grower.get_height()
+        fat_ratio_before = self.grower.get_fat_ratio()
+
+        gain = self.grower.apply_bodybuilder_flex(self.workout_muscle_gain)
+        report = util.get_growth_report(
+            mass_before, self.grower.get_mass(),
+            height_before, self.grower.get_height(),
+            fat_ratio_before, self.grower.get_fat_ratio(),
+            self.grower.units
+        )
+        fans = self.grower.get_bodybuilder_fans()
+
+        embed = discord.Embed(
+            title="Flexing for the Crowd!",
+            description=(
+                f"**{interaction.user.display_name}** hits a pose in front of **{fans:,}** fans!\n\n"
+                f"{report}"
+            ),
+            color=0x2ECC71
+        )
+
+        await interaction.response.edit_message(view=self)
+        await interaction.followup.send(embed=embed)
 
 class Game(commands.Cog, name="game"):
     def __init__(self, bot) -> None:
@@ -3195,16 +3168,12 @@ class Game(commands.Cog, name="game"):
         description = f"Your troves: **{formatted_troves}**."
         pending_blessed = grower.get_pending_blessed_troves()
         if pending_blessed > 0:
-            formatted_pending = util.format_quantity(
-                pending_blessed * ureg.kg,
-                grower.units
-            )
+            formatted_pending = util.format_quantity(pending_blessed * ureg.kg, grower.units)
             cap = grower.get_blessed_storage_cap()
-            full_note = (
-                " — **Storage Full!**" if cap > 0 and pending_blessed >= cap else ""
-            )
-            description += f"\nUnclaimed Blessed troves: **{formatted_pending}**{full_note} (use `/blessing` to claim)."
+            full_note = " — **Storage Full!**" if cap > 0 and pending_blessed >= cap else ""
+            description += f"\nUnclaimed troves payout: **{formatted_pending}**{full_note} (use `/fans` to claim)."
 
+        # Build an embed displaying the user's balance
         embed = discord.Embed(
             title="💰 Hoard Balance",
             description=description,
@@ -3225,11 +3194,12 @@ class Game(commands.Cog, name="game"):
         current_level = grower.level
         current_exp = grower.experience
         exp_to_next = grower.get_exp_required_for_next_level()
-        exp_pct = int(current_exp / exp_to_next * 100)
+        exp_percent = (current_exp / exp_to_next) * 100
 
         # Format values nicely (using utility formatting if available, or standard string representation)
         formatted_exp = f"{current_exp:.0f}" if isinstance(current_exp, float) else f"{current_exp:,}"
         formatted_next = f"{exp_to_next:.0f}" if isinstance(exp_to_next, float) else f"{exp_to_next:,}"
+        formatted_exp_percentage = f"{exp_percent:.0f}%"
 
         # Build an embed displaying the user's level and experience status
         embed = discord.Embed(
@@ -3237,7 +3207,7 @@ class Game(commands.Cog, name="game"):
             description=(
                 f"Talent level: **{current_level}**\n"
                 f"Exp: **{formatted_exp} / {formatted_next}**\n"
-                f"Exp %: **{exp_pct} / 100%**"
+                f"Exp%: **{formatted_exp_percentage} / 100%**"
             ),
             color=0x3498db
         )
@@ -3324,7 +3294,7 @@ class Game(commands.Cog, name="game"):
                 # We solve: ratio = (tier / 9) ^ exponent
                 # So: tier = 9 * (ratio ^ (1 / exponent))
                 # This makes the first tiers very 'thin' (easy to skip)
-                # and the last tiers very 'wide' (hard to reach)
+                # and the last tiers very 'wide' (hard to reachg)
                 tier = int(9 * (ratio ** (1 / exponent)))
                 return max(0, min(9, tier))
 
@@ -3352,9 +3322,34 @@ class Game(commands.Cog, name="game"):
                 ["Hyper-Defined", "Max-Density", "Pure-Form", "Absolute", "Alpha", "Apex", "Summit", "Pinnacle", "Peak",
                  "Paradigm"]
             ]
+            base_title = matrix[m_tier][f_tier]
 
-            return matrix[m_tier][f_tier]
+            max_m = limits.get('max_m', 0.0)
+            max_f = limits.get('max_f', 0.0)
+            m_over = (m_mass / max_m) if (max_m > 0 and m_mass > max_m) else 0.0
+            f_over = (f_mass / max_f) if (max_f > 0 and f_mass > max_f) else 0.0
 
+            peak_over = max(m_over, f_over)
+            if peak_over > 1.0:
+                if peak_over >= 5.0:
+                    tier_word = "Godlike Hyper"
+                elif peak_over >= 3.0:
+                    tier_word = "Ultra Hyper"
+                elif peak_over >= 2.0:
+                    tier_word = "Super Hyper"
+                else:
+                    tier_word = "Hyper"
+
+                if m_over > 1.0 and f_over > 1.0:
+                    tag = f"{tier_word}-Behemoth"
+                elif m_over > 1.0:
+                    tag = f"{tier_word}-Built"
+                else:
+                    tag = f"{tier_word}-Plump"
+
+                return f"{tag} • {base_title}"
+
+            return base_title
         author_player = util.get_player_from_member(ctx, ctx.author)
         if user is None:
             user = ctx.author
@@ -3401,6 +3396,22 @@ class Game(commands.Cog, name="game"):
         t_f = sum(getattr(t, 'fat_content', 0) for t in torsos)
         t_chyme = sum(getattr(t, 'metabolic_chyme', 0) for t in torsos)
 
+        #Body composition
+        total_mass = this_player.get_mass()
+        muscle_mass = this_player.get_muscle_mass()
+        fat_mass = this_player.get_fat_mass()
+        base_mass = this_player.get_base_mass()
+
+        muscle_p = this_player.get_species_muscle_ratio()
+        fat_p = this_player.get_species_fat_ratio()
+        fitness_p = this_player.fitness_ratio
+
+        muscle_comp = muscle_mass / total_mass if total_mass > 0 else 0.0
+        fat_comp = fat_mass / total_mass if total_mass > 0 else 0.0
+        base_comp = base_mass / total_mass if total_mass > 0 else 0.0
+
+        body_title = get_body_type_title(this_player)
+
         # Summing up contents and capacity
         stomach_content = t_p + t_c + t_f + t_chyme
         stomach_capacity = sum(getattr(t, 'stomach_capacity', 2.5) for t in torsos)
@@ -3425,8 +3436,8 @@ class Game(commands.Cog, name="game"):
         muscle_mass = this_player.get_muscle_mass()
         fat_mass = this_player.get_fat_mass()
 
-        muscle_p = muscle_mass / total_mass if total_mass > 0 else 0
-        fat_p = fat_mass / total_mass if total_mass > 0 else 0
+        muscle_p = this_player.get_species_muscle_ratio()
+        fat_p = this_player.get_species_fat_ratio()
         fitness_p = this_player.fitness_ratio
         body_title = get_body_type_title(this_player)
         # --- NSFW ---
@@ -3630,7 +3641,8 @@ class Game(commands.Cog, name="game"):
             f"{measurements_str}\n"
             f"\n"
             f"**Build type:** {body_title}\n"
-            f"└ `Muscle: {muscle_p:.1%} | Fat: {fat_p:.1%} | Fitness: {fitness_p:.1%}`\n"
+            f"├ `Muscle: {muscle_p:>5,.1f}x | Fat: {fat_p:>5,.1f}x | Fitness: {fitness_p:>.1%}`\n"
+            f"└ `Composition:  Muscle: {muscle_comp:>6.1%} | Fat: {fat_comp:>6.1%}`\n"
             f"{nsfw_details}"
             f"\n"
             f"{stamina_section}\n"
@@ -3746,62 +3758,42 @@ class Game(commands.Cog, name="game"):
 
     market_group = app_commands.Group(name="market", description="Commands for the universe market system")
 
-    @market_group.command(
-        name="list",
-        description="List an item from your inventory onto the market"
-    )
+    @market_group.command(name="list", description="List an item from your inventory onto the market")
     @app_commands.describe(
         index="The number of the item in your inventory",
-        price="The price in berries (e.g., '25', '100.5', '1500 berries')"
+        price="The price with units (e.g., '2 kg', '1.6 Mt', '500 pounds')"
     )
     @require_player(allow_trapped=False, allow_overfilled=False)
-    async def market_list(
-        self,
-        interaction: discord.Interaction,
-        index: int,
-        price: str
-    ):
+    async def market_list(self, interaction: discord.Interaction, index: int, price: str):
         """Lists an item for sale on the current universe's market."""
         ctx = await commands.Context.from_interaction(interaction)
         this_player = util.get_player_from_ctx(ctx)
 
         inventory = this_player.get_inventory()
         if index < 1 or index > len(inventory):
-            await interaction.response.send_message(
-                "Invalid item number!",
-                ephemeral=True
-            )
+            await interaction.response.send_message("Invalid item number!", ephemeral=True)
             return
-
-        cleaned_price = price.strip().lower()
-        for suffix in ("berries", "berry"):
-            if cleaned_price.endswith(suffix):
-                cleaned_price = cleaned_price[: -len(suffix)].strip()
-                break
-        cleaned_price = cleaned_price.replace(",", "").replace("_", "")
 
         try:
-            price_in_berries = float(cleaned_price)
-        except ValueError:
+            parsed_price = util.ureg.Quantity(price)
+        except Exception:
             await interaction.response.send_message(
-                "Invalid price format! Please enter a number of berries (e.g., `25`, `100.5`, or `1500 berries`).",
+                "Invalid price format! Please specify a number and unit (e.g., `2 kg`, `1.5 tons`, `500 mg`).",
                 ephemeral=True
             )
             return
 
-        if not math.isfinite(price_in_berries) or price_in_berries <= 0:
+        try:
+            price_in_kg = parsed_price.to('kg').magnitude
+        except Exception:
             await interaction.response.send_message(
-                "Price must be a finite number greater than zero!",
+                "Invalid units! The price must be specified in units of mass (e.g., kg, grams, tons, pounds).",
                 ephemeral=True
             )
             return
 
-        price_in_berries = round(price_in_berries, 2)
-        if price_in_berries <= 0:
-            await interaction.response.send_message(
-                "Price must be at least 0.01 berries!",
-                ephemeral=True
-            )
+        if price_in_kg <= 0:
+            await interaction.response.send_message("Price must be greater than zero!", ephemeral=True)
             return
 
         item = inventory.pop(index - 1)
@@ -3810,19 +3802,16 @@ class Game(commands.Cog, name="game"):
         if not hasattr(universe, 'market') or universe.market is None:
             universe.market = universe.market
 
-        universe.market.list_item(
-            seller_id=this_player.id,
-            item=item,
-            price=price_in_berries
-        )
+        universe.market.list_item(seller_id=this_player.id, item=item, price=price_in_kg)
 
         embed = discord.Embed(
             title="Market Listing Created",
             description=f"Successfully listed **{item.name}**"
-                        f" for **{format_berries(price_in_berries)}**.",
+                        f" for **{util.format_quantity(price_in_kg * ureg.kg, this_player.units)}**.",
             color=0x00FF00
         )
         await interaction.response.send_message(embed=embed)
+
     @market_group.command(name="unlist", description="Remove your item from the market and return it to your inventory")
     @app_commands.describe(index="The number of your market offer to remove")
     @require_player(allow_trapped=False, allow_overfilled=False)
@@ -3961,10 +3950,7 @@ class Game(commands.Cog, name="game"):
         market = getattr(universe, 'market', None)
 
         if not market or index < 1 or index > len(market.offers):
-            await interaction.response.send_message(
-                "Invalid market offer number!",
-                ephemeral=True
-            )
+            await interaction.response.send_message("Invalid market offer number!", ephemeral=True)
             return
 
         offer = market.offers[index - 1]
@@ -3972,26 +3958,21 @@ class Game(commands.Cog, name="game"):
         # Prevent buying NSFW items on non-NSFW channels
         is_channel_nsfw = getattr(interaction.channel, 'nsfw', False)
         if getattr(offer.item, 'nsfw', False) and not is_channel_nsfw:
-            await interaction.response.send_message(
-                "???",
-                ephemeral=True
-            )
+            await interaction.response.send_message("???",
+                                                    ephemeral=True)
             return
 
         # Prevent buying your own item
         if offer.seller_id == this_player.id:
-            await interaction.response.send_message(
-                "You cannot buy your own item!",
-                ephemeral=True
-            )
+            await interaction.response.send_message("You cannot buy your own item!", ephemeral=True)
             return
 
-        # Check if buyer has enough berries before showing confirmation
-        buyer_berries = getattr(this_player, "berries", 0.0)
-        if buyer_berries < offer.price:
+        # Check if buyer has enough troves before showing confirmation
+        buyer_troves = getattr(this_player, "troves", 0.0)
+        if buyer_troves < offer.price:
             await interaction.response.send_message(
-                f"You don't have enough berries! Required: **{format_berries(offer.price)}**, "
-                f"available: **{format_berries(buyer_berries)}**.",
+                f"You don't have enough troves! Required: **{format_quantity(offer.price * ureg.kg, this_player.units)}**, "
+                f"available: **{format_quantity(buyer_troves * ureg.kg, this_player.units)}**.",
                 ephemeral=True
             )
             return
@@ -4001,10 +3982,11 @@ class Game(commands.Cog, name="game"):
         embed = discord.Embed(
             title="Confirm Purchase",
             description=f"Do you really want to buy **{offer.item.name}** for "
-                        f"**{format_berries(offer.price)}**?",
+                        f"**{util.format_quantity(offer.price * ureg.kg, this_player.units)}**?",
             color=0xFFA500
         )
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
     @inventory_group.command(name="show", description="Displays your inventory")
     @require_player(allow_trapped=True, allow_overfilled=True)
     async def inventory_show(self, interaction: discord.Interaction):
@@ -4247,27 +4229,13 @@ class Game(commands.Cog, name="game"):
                 if not getattr(v, 'nsfw', False)
             }
 
-        berry_balance = max(0.0, float(getattr(this_player, "berries", 0.0) or 0.0))
-        fill_pct = Potion.NEW_POTION_STOMACH_PCT * 100.0
-        dur_days = Potion.NEW_POTION_DURATION_SECONDS / 86400.0
-
         view = BrewPotionView(AVAILABLE_POTIONS, this_player, this_player.units)
         embed = discord.Embed(
             title="🧪 Alchemical Workbench",
-            description=(
-                "Select the potion you wish to brew from the dropdown menu below.\n\n"
-                f"**Potion guide:**\n"
-                f"**Cost:** 1 berry & 1 stamina bar (you have **{format_berries(berry_balance)}**)\n"
-                f"Potions fill **{fill_pct:g}%** of your stomach\n"
-                f"All non-cooking potions last **{dur_days:g}** day (Duration stacks)"
-            ),
+            description="Select the potion you wish to brew from the dropdown menu below.",
             color=0x9900FF
         )
-        await ctx.interaction.response.send_message(
-            embed=embed,
-            view=view,
-            ephemeral=False
-        )
+        await ctx.interaction.response.send_message(embed=embed, view=view, ephemeral=False)
 
     @commands.hybrid_command(name="cook", description="Cook a meal and add it to your inventory.")
     @require_player(allow_trapped=False, allow_overfilled=False)
@@ -4665,7 +4633,7 @@ class Game(commands.Cog, name="game"):
         daily_rate = this_player.get_blessed_daily_trove_rate()
         pending_troves = this_player.get_pending_blessed_troves()
         embed.add_field(
-            name="Blessed Troves",
+            name="Bodybuilder Fan Troves",
             value=(
                 f"Tier: `{this_player.blessed_tier()}`\n"
                 f"Added to Unclaimed: **+{util.format_quantity(troves_gained * ureg.kg, units)}**\n"
@@ -4901,9 +4869,10 @@ class Game(commands.Cog, name="game"):
     async def work(self, ctx: commands.Context):
         await ctx.defer()
         await execute_event(ctx, "work")
+
     @commands.hybrid_command(name="reserve", description="Check your reserve without triggering it!")
     @require_player(allow_trapped=True, allow_overfilled=True)
-    @app_commands.describe(member="Player to Inspect (Default to you)")
+    @app_commands.describe(member="Player to inspect (defaults to you)")
     async def reserve_check(self, ctx: commands.Context, member: discord.Member = None):
         target = member or ctx.author
         grower = util.get_player_from_member(ctx, target)
@@ -4929,7 +4898,7 @@ class Game(commands.Cog, name="game"):
         elif pct >= 85.0:
             status = "Almost Full!"
         else:
-            status = "safe"
+            status = "Safe"
         embed = discord.Embed(
             title=f"{target.display_name}'s Reserve!",
             description=(
@@ -4939,248 +4908,87 @@ class Game(commands.Cog, name="game"):
             color=0xFF3333 if current_reserve > max_reserve else 0x3498DB,
         )
         await ctx.send(embed=embed)
-    @commands.hybrid_command(
-        name="convert_troves_to_berries",
-        description="Turn your troves into berries."
-    )
-    @app_commands.describe(
-        amount="Amount of troves to convert (e.g., '50 kg', '200', or all"
-    )
-    @require_player(allow_trapped=False, allow_overfilled=True)
-    async def convert_troves_to_berries(self, ctx: commands.Context, amount: str):
-        grower = util.get_player_from_ctx(ctx)
-        is_slash = bool(ctx.interaction)
 
-        if grower.troves <= 0:
-            await ctx.send("You don't have any troves to convert!", ephemeral=is_slash)
-            return
-
-        raw = amount.strip().lower()
-        if raw == "all":
-            trove_amount_kg = grower.troves
-        else:
-            try:
-                # Try parsing with units first (e.g., "50 kg", "200 lbs")
-                trove_amount_kg = util.parse_physical_quantity(raw, dimension="mass")
-            except Exception:
-                # Fallback to plain numeric value (assumed kg)
-                try:
-                    trove_amount_kg = float(raw)
-                except ValueError:
-                    await ctx.send(
-                        "Invalid amount! Use a mass like `50 kg`, `200 lbs`, a number, or `all`.",
-                        ephemeral=is_slash
-                    )
-                    return
-
-        if trove_amount_kg <= 0:
-            await ctx.send("Amount must be greater than zero!", ephemeral=is_slash)
-            return
-
-        rate = grower.get_trove_to_berry_rate()
-        troves_before = grower.troves
-        berries_gained = grower.convert_troves_to_berries(trove_amount_kg)
-        troves_spent = troves_before - grower.troves
-
-        if berries_gained <= 0:
-            await ctx.send(
-                "Could not convert troves (you may already be at the berry limit).",
-                ephemeral=is_slash
-            )
-            return
-
-        berry_label = (
-            "berry" if math.isclose(berries_gained, 1.0, abs_tol=1e-6) else "berries"
-        )
-        total_label = (
-            "berry" if math.isclose(grower.berries, 1.0, abs_tol=1e-6) else "berries"
-        )
-
-        spent_str = util.format_quantity(troves_spent * ureg.kg, grower.units)
-        rem_troves_str = util.format_quantity(grower.troves * ureg.kg, grower.units)
-        rate_str = util.format_quantity(rate * ureg.kg, grower.units)
-
-        embed = discord.Embed(
-            title="Troves Converted to Berries",
-            description=(
-                f"Converted **{spent_str}** of troves into **{berries_gained:,.2f} {berry_label}**!\n\n"
-                f"**Current Rate:** `{rate_str}` per berry\n"
-                f"**Remaining Troves:** {rem_troves_str}\n"
-                f"**Total Berries:** {grower.berries:,.2f} {total_label}"
-            ),
-            color=0x9B59B6
-        )
-        await ctx.send(embed=embed)
+    GYM_FEE_MASS_FRACTION = 0.002  # 0.2% of total body mass per session
+    GYM_FEE_MIN_KG = 0.1  # Minimum fee
 
     @commands.hybrid_command(
-        name="convert_berries_to_troves",
-        description="Convert berries back into troves (3% tax)."
-    )
-    @require_player(allow_trapped=False, allow_overfilled=True)
-    @app_commands.describe(amount="Number of berries to convert, or 'all'")
-    async def convert_berries_to_troves(self, ctx: commands.Context, amount: str):
-        grower = util.get_player_from_ctx(ctx)
-        current_berries = grower.berries
-
-        if current_berries <= 0:
-            await ctx.send("You don't have any berries to convert.", ephemeral=True)
-            return
-
-        cleaned = amount.strip().lower().replace(",", "")
-        if cleaned in ("all", "max"):
-            berry_amount = current_berries
-        else:
-            try:
-                berry_amount = float(cleaned)
-            except ValueError:
-                await ctx.send(
-                    "Invalid amount! Enter a positive number of berries or `all`.",
-                    ephemeral=True
-                )
-                return
-
-        if not math.isfinite(berry_amount) or berry_amount <= 0:
-            await ctx.send(
-                "Please enter a berry amount greater than 0.",
-                ephemeral=True
-            )
-            return
-
-        if berry_amount > current_berries:
-            await ctx.send(
-                f"You don't have enough berries! Requested: **{format_berries(berry_amount)}**, "
-                f"available: **{format_berries(current_berries)}**.",
-                ephemeral=True
-            )
-            return
-
-        rate = grower.get_trove_to_berry_rate()
-        tax_pct = grower.BERRY_TO_TROVES_TAXES * 100.0
-        gross_troves = berry_amount * rate
-        troves_gained = grower.convert_berries_to_troves(berry_amount)
-
-        if troves_gained <= 0:
-            await ctx.send("Conversion failed — no troves were gained.", ephemeral=True)
-            return
-
-        tax_lost = max(0.0, gross_troves - troves_gained)
-        gained_str = util.format_quantity(troves_gained * ureg.kg, grower.units)
-        tax_str = util.format_quantity(tax_lost * ureg.kg, grower.units)
-        total_troves_str = util.format_quantity(grower.troves * ureg.kg, grower.units)
-        effective_rate_str = util.format_quantity(
-            rate * (1.0 - grower.BERRY_TO_TROVES_TAXES) * ureg.kg,
-            grower.units
-        )
-
-        embed = discord.Embed(
-            title="Berries Converted to Troves",
-            description=(
-                f"Spent: **{format_berries(berry_amount)}**\n"
-                f"Gained: **{gained_str}** *(after {tax_pct:g}% tax: -{tax_str})*\n"
-                f"Effective Rate: **{effective_rate_str} / berry**\n\n"
-                f"**Remaining Berries:** {format_berries(grower.berries)}\n"
-                f"**Total Troves:** {total_troves_str}"
-            ),
-            color=0xF1C40F
-        )
-        await ctx.send(embed=embed)
-
-    @commands.hybrid_command(
-        name="berries",
-        description="Checks your current berries balance."
+        name="fans",
+        description="View your Bodybuilder fan count, daily trove rate, and claim pending troves."
     )
     @require_player(allow_trapped=True, allow_overfilled=True)
-    async def berries_command(self, ctx: commands.Context):
-        grower = util.get_player_from_ctx(ctx)
-        rate = grower.get_trove_to_berry_rate()
-        rate_str = util.format_quantity(rate * ureg.kg, grower.units)
-
-        embed = discord.Embed(
-            title="Berry Pouch",
-            description=(
-                f"Your berries: **{format_berries(grower.berries)}**\n"
-                f"Max capacity: `{format_berries(grower.max_berries)}`\n"
-                f"Current conversion rate: `{rate_str}` of troves per berry"
-            ),
-            color=0x9B59B6
-        )
-        await ctx.send(embed=embed)
-
-    @commands.hybrid_command(
-        name="offer_berries",
-        description="Offer berries to the Tree of Growth using your Blessed talent."
-    )
-    @app_commands.describe(
-        amount="Number of berries to offer (e.g., '10', '2.5', or 'all')"
-    )
-    @require_player(allow_trapped=False, allow_overfilled=False)
-    async def offer_berries(self, ctx: commands.Context, amount: str):
+    async def fans_command(self, ctx: commands.Context):
         grower = util.get_player_from_ctx(ctx)
         is_slash = bool(ctx.interaction)
 
-        if grower.blessed_tier() <= 0:
+        if grower.bodybuilder_tier() <= 0 and grower.get_pending_blessed_troves() <= 0:
             await ctx.send(
-                "You need the **Blessed** talent unlocked to offer berries to the Tree!",
+                "You need the **Bodybuilder** talent unlocked to view your fans!",
                 ephemeral=is_slash
             )
             return
 
-        if grower.berries <= 0:
-            await ctx.send("You don't have any berries to offer!", ephemeral=is_slash)
-            return
+        view = BlessedClaimView(grower, ctx.author.id)
+        await ctx.send(embed=view.build_embed(), view=view)
 
-        raw = amount.strip().lower()
-        if raw == "all":
-            berry_amount = grower.berries
-        else:
-            try:
-                berry_amount = float(raw)
-            except ValueError:
-                await ctx.send(
-                    "Invalid amount! Enter a number like `10`, `2.5`, or `all`.",
-                    ephemeral=is_slash
-                )
-                return
+    @commands.hybrid_command(
+        name="gym",
+        description="Pay a trove fee based on your size for a full-body workout without protein or stamina costs."
+    )
+    @require_player(allow_trapped=False, allow_overfilled=False)
+    async def gym_command(self, ctx: commands.Context):
+        grower = util.get_player_from_ctx(ctx)
+        is_slash = bool(ctx.interaction)
 
-        if berry_amount <= 0:
-            await ctx.send("Amount must be greater than zero!", ephemeral=is_slash)
-            return
-
-        if berry_amount > grower.berries:
+        if grower.bodybuilder_tier() <= 0:
             await ctx.send(
-                f"You don't have enough berries! Requested: **{format_berries(berry_amount)}**, "
-                f"available: **{format_berries(grower.berries)}**.",
+                "You need the **Bodybuilder** talent unlocked to enter the special gym!",
                 ephemeral=is_slash
             )
             return
 
-        mass_before = grower.get_mass()
-        height_before = grower.get_height()
-        fat_ratio_before = grower.get_fat_ratio()
-
-        mass_gain = grower.consume_berries_for_blessed_growth(berry_amount)
-        if mass_gain <= 0:
-            await ctx.send("Could not complete the offering.", ephemeral=is_slash)
+        fee = max(self.GYM_FEE_MIN_KG, grower.get_mass() * self.GYM_FEE_MASS_FRACTION)
+        if grower.troves < fee:
+            req_fmt = util.format_quantity(fee * ureg.kg, grower.units)
+            have_fmt = util.format_quantity(grower.troves * ureg.kg, grower.units)
+            await ctx.send(
+                f"Not enough troves for the gym fee! Required: **{req_fmt}**, available: **{have_fmt}**.",
+                ephemeral=is_slash
+            )
             return
 
-        report = util.get_growth_report(
-            mass_before, grower.get_mass(),
-            height_before, grower.get_height(),
-            fat_ratio_before, grower.get_fat_ratio(),
-            grower.units
-        )
+        try:
+            workout_result = await process_workout(
+                this_player=grower,
+                exercise="full_body",
+                workout_type="strength",
+                free_stamina=True,
+                free_protein=True,
+            )
+            if isinstance(workout_result, tuple) and len(workout_result) == 2:
+                report_text, muscle_gain = workout_result
+            else:
+                report_text = str(workout_result)
+                muscle_gain = 0.0
+        except ValueError as e:
+            await ctx.send(str(e), ephemeral=is_slash)
+            return
+
+        grower.troves -= fee
+        fee_fmt = util.format_quantity(fee * ureg.kg, grower.units)
+        rem_fmt = util.format_quantity(grower.troves * ureg.kg, grower.units)
 
         embed = discord.Embed(
-            title="Offering Accepted",
+            title="🏋Special Gym Session",
             description=(
-                f"You offer **{format_berries(berry_amount)}** to the Tree of Growth...\n"
-                f"The Tree's blessing surges through you!\n\n"
-                f"{report}\n\n"
-                f"**Remaining Berries:** {format_berries(grower.berries)}"
+                f"Paid **{fee_fmt}** in troves for a full-body routine.\n\n"
+                f"{report_text}\n\n"
+                f"**Remaining Troves:** {rem_fmt}"
             ),
-            color=0x2ECC71
+            color=0x3498DB
         )
-        await ctx.send(embed=embed)
+        flex_view = BodybuilderFlexView(grower, float(muscle_gain or 0.0))
+        await ctx.send(embed=embed, view=flex_view)
 
     @commands.hybrid_command(
         name="blessing",
@@ -5203,7 +5011,7 @@ class Game(commands.Cog, name="game"):
 
     @commands.hybrid_command(
         name="reset_character",
-        description="[ADMIN] it completely wipes your character -Rico."
+        description="[ADMIN] Completely wipes a character back to base stats."
     )
     @commands.has_permissions(administrator=True)
     @app_commands.default_permissions(administrator=True)
@@ -5233,8 +5041,8 @@ class Game(commands.Cog, name="game"):
                 f"This will **permanently wipe** **{target.display_name}** ({target.mention}) "
                 f"back to a brand-new character:\n"
                 f"• Body & stats reset (currently **{current_mass}**)\n"
-                f"• Inventory, active effects, and queued potion effects cleared\n"
-                f"• Troves, berries, and unclaimed blessed troves zeroed\n"
+                f"• Inventory and active effects cleared\n"
+                f"• Troves and unclaimed fan troves zeroed\n"
                 f"• Talents, XP, fitness, and size reserve reset\n\n"
                 f"This cannot be undone."
             ),

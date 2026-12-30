@@ -8,7 +8,6 @@ from typing import Optional
 import effect
 import item
 
-
 # We use TYPE_CHECKING to avoid circular imports, as Universe likely imports Player.
 # One must avoid such messy entanglements in polite society.
 if TYPE_CHECKING:
@@ -174,8 +173,21 @@ def get_body_preset(preset: BodyType, owner=None):
         body['tail'].set_point_frac = (8.00, 0.50)
 
     return body
-# Max berries one can hold
-MAX_BERRIES = 1e12
+_BASELINE_COMPOSITION_CACHE: Dict[BodyType, tuple[float, float]] = {}
+
+
+def get_body_baseline_ratios(preset: BodyType) -> tuple[float, float]:
+    """Returns (starting_muscle / starting_base, starting_fat / starting_base) for a BodyType."""
+    if preset not in _BASELINE_COMPOSITION_CACHE:
+        sample = get_body_preset(preset)
+        base = sum(p.mass for p in sample.values())
+        if base > 0:
+            m_ratio = sum(p.muscle_mass for p in sample.values()) / base
+            f_ratio = sum(p.fat_mass for p in sample.values()) / base
+        else:
+            m_ratio, f_ratio = 1.0, 1.0
+        _BASELINE_COMPOSITION_CACHE[preset] = (m_ratio, f_ratio)
+    return _BASELINE_COMPOSITION_CACHE[preset]
 
 class PlayerTalentProgress:
     def __init__(self, tier: int = 0, exp: int = 0):
@@ -205,8 +217,6 @@ class Player:
 
         # Resource and state initialization
         self._troves = 0.0
-        self._berries = 0.0
-        # Max trove cap level and Max berries one can hold
         self.stamina = 0
         self.inventory: List[item.Item] = []
         self.effects: List[effect.Effect] = []
@@ -231,18 +241,20 @@ class Player:
         self.initial_mass = self.get_mass()
 
     def reset_to_base(self):
-        """Wipes all stats, items, currencies, effects, and talents back to a fresh Player."""
+        """Wipes all stats, items, troves, effects, and talents back to a fresh Player."""
         player_id = self.id
         universe_instance = self._universe
 
-        # Clear every attribute (including dynamic/legacy fields like pending_blessed_troves,
-        # queued_effects, and _tokens), then rebuild defaults from __init__ in place.
+        # Clear every attribute (including dynamic fields like pending_blessed_troves),
+        # then rebuild defaults from __init__ in place.
         self.__dict__.clear()
         self.__init__(player_id, universe_instance)
 
     @property
     def troves(self) -> float:
-        return getattr(self, "_troves", 0.0)
+        if "_troves" in self.__dict__:
+            return float(self.__dict__["_troves"] or 0.0)
+        return float(self.__dict__.get("troves", 0.0) or 0.0)
 
     @troves.setter
     def troves(self, value: float):
@@ -250,30 +262,12 @@ class Player:
         self._troves = max(0.0, float(value))
 
     @property
-    def max_berries(self) -> float:
-        return float(getattr(self, "_max_berries", MAX_BERRIES))
-
-    @property
-    def berries(self) -> float:
-        # Still don't think this is needed but I'll leave it -Rico it imports the old tokens to berries
-        if not hasattr(self, "_berries") and hasattr(self, "_tokens"):
-            self._berries = max(
-                0.0,
-                min(float(getattr(self, "_tokens", 0.0) or 0.0), MAX_BERRIES)
-            )
-        return float(getattr(self, "_berries", 0.0) or 0.0)
-
-    @berries.setter
-    def berries(self, value: float):
-        self._berries = max(0.0, min(float(value), MAX_BERRIES))
-
-    @property
     def experience(self) -> int:
         return sum(progress.exp for progress in self.talents.values())
 
     def get_growth_talent_experience(self) -> float:
         """Sum accumulated experience exclusively from growth-related talents."""
-        growth_talent_keys = {"hoard_grower", "blessed", "growth_spurt"}
+        growth_talent_keys = {"hoard_grower", "bodybuilder", "growth_spurt"}
         total_growth_exp = 0.0
         for talent_id, progress in self.talents.items():
             if talent_id in growth_talent_keys:
@@ -329,7 +323,7 @@ class Player:
         if not hasattr(self, 'talents') or self.talents is None:
             self.talents = {}
 
-            # Initialize talent progress if it doesn't exist yet
+        # Initialize talent progress if it doesn't exist yet
         if talent_name not in self.talents:
             self.talents[talent_name] = PlayerTalentProgress()
 
@@ -341,7 +335,6 @@ class Player:
         # Check if the total experience milestone was reached for a new talent point
         self.check_experience_level_up()
 
-        # So locked talents don't crash
     def get_talent_tier(self, talent_name: str) -> int:
         talents = getattr(self, 'talents', None)
         if not isinstance(talents, dict):
@@ -349,10 +342,61 @@ class Player:
         progress = talents.get(talent_name.lower().strip())
         if progress is None:
             return 0
-        return max(0, int(getattr(progress, 'tier', 0)or 0))
+        return max(0, int(getattr(progress, 'tier', 0) or 0))
+
+    BODYBUILDER_FAN_DIVISOR = 0.05  # How much troves per day for a fan
+    BODYBUILDER_TROVES_PER_FAN_DAY = 0.05  # How much troves each fan gives
+    BODYBUILDER_FLEX_GROWTH_FRACTION = 0.50  # The pct of mass you gain based on your workout (per tier)
+    REGULAR_MUSCLE_FRAC = 0.80  # 100% = regular person's muscle relative to base frame
+    REGULAR_FAT_FRAC = 0.35  # 100% = regular person's fat relative to base frame
+
+    def bodybuilder_tier(self) -> int:
+        return self.get_talent_tier("bodybuilder")
 
     def blessed_tier(self) -> int:
-        return self.get_talent_tier("blessed")
+        """In case blessed still exist."""
+        return self.bodybuilder_tier()
+
+    def get_bodybuilder_base_trove_rate(self) -> float:
+        """Underlying muscle/mass formula (kg/day) reused from Blessed."""
+        tier = self.bodybuilder_tier()
+        if tier <= 0:
+            return 0.0
+
+        total_mass = max(0.0, float(self.get_mass() or 0.0))
+        muscle_mass = max(0.0, float(self.get_muscle_mass() or 0.0))
+        non_muscle_mass = max(0.0, total_mass - muscle_mass)
+
+        muscle_daily_rate = 0.005  # 0.5% of muscle mass per day
+        other_mass_daily_rate = 0.000025  # 0.0025% of non-muscle mass per day
+        return ((muscle_mass * muscle_daily_rate) + (
+                    non_muscle_mass * other_mass_daily_rate)) * tier
+
+    def get_bodybuilder_fans(self) -> int:
+        """Reskinned fan count: floor(base_rate / K), with a 1-fan floor once unlocked."""
+        base_rate = self.get_bodybuilder_base_trove_rate()
+        if self.bodybuilder_tier() <= 0 or base_rate <= 0:
+            return 0
+        fans = math.floor(base_rate / self.BODYBUILDER_FAN_DIVISOR)
+        return max(1, fans)
+
+    def apply_bodybuilder_flex(self, workout_muscle_gain: float) -> float:
+        """Scales the entire body proportionally so post-workout muscle % is preserved."""
+        tier = self.bodybuilder_tier()
+        if tier <= 0:
+            return 0.0
+
+        current_mass = self.get_mass()
+        if current_mass <= 0:
+            return 0.0
+
+        baseline = max(0.05, float(workout_muscle_gain or 0.0))
+        gain = baseline * self.BODYBUILDER_FLEX_GROWTH_FRACTION * tier
+
+        scale_factor = ((current_mass + gain) / current_mass) ** (1.0 / 3.0)
+        self.scale_all_body_parts(scale_factor)
+        self.add_experience("bodybuilder", gain)
+        return gain
 
     @property
     def max_stamina(self) -> float:
@@ -408,7 +452,6 @@ class Player:
             return 0.0
 
         return current_fitness / denominator
-
 
     # --- SIZE RESERVE ---
     @property
@@ -564,6 +607,52 @@ class Player:
 
     def get_muscle_mass(self):
         return sum(part.muscle_mass for part in self.body.values() if isinstance(part, Body))
+
+    def get_strength(self):
+        """
+        Returns effective strength in "kg of muscle" units.
+
+        Strength is driven by muscle mass, boosted by how muscular the body is
+        (muscle fraction of total mass), and mildly reduced when body fat is far
+        from an optimal level.
+        """
+        total_mass = self.get_mass()
+        if total_mass <= 0.0:
+            return 0.0
+
+        muscle_mass = self.get_muscle_mass()
+        if muscle_mass <= 0.0:
+            return 0.0
+
+        fat_mass = self.get_fat_mass()
+
+        # Body composition as fractions of total mass, clamped to [0, 1]
+        # to protect against inconsistent mass data.
+        m_ratio = min(max(muscle_mass / total_mass, 0.0), 1.0)
+        f_ratio = min(max(fat_mass / total_mass, 0.0), 1.0)
+
+        # Muscularity bonus: equals 1.0 at the pivot muscle fraction (50%).
+        # With an exponent above 1 it grows faster than linearly above the
+        # pivot and drops faster below it.
+        pivot_ratio = 0.50
+        pivot_exponent = 1.6
+        ratio_gain = (m_ratio / pivot_ratio) ** pivot_exponent
+
+        # Fat penalty: a Gaussian bell around an "optimal" fat fraction.
+        # The optimum is lower for more muscular bodies
+        # (22% fat at 0% muscle, 12% fat at 100% muscle).
+        optimal_fat_ratio = 0.12 + 0.10 * (1.0 - m_ratio)
+        # A large sigma makes the bell wide, so the penalty grows slowly.
+        fat_sigma = 0.25
+        fat_bell = math.exp(-((f_ratio - optimal_fat_ratio) ** 2) / (2.0 * (fat_sigma ** 2)))
+
+        # Reference fat factor of the pivot body (50% muscle, 15% fat),
+        # used to normalize the result so that body scores about 1.0.
+        ref_opt_fat = 0.12 + 0.10 * (1.0 - pivot_ratio)
+        ref_bell = math.exp(-((0.15 - ref_opt_fat) ** 2) / (2.0 * (fat_sigma ** 2)))
+
+        # the result is muscle mass scaled by the muscularity and fat factors.
+        return muscle_mass * ratio_gain * (fat_bell / ref_bell)
 
     @property
     def stomach_capacity(self) -> float:
@@ -725,7 +814,6 @@ class Player:
         total_max_with_effects = self.max_size_reserve
         safe_cap = total_max_with_effects * 1.5
 
-
         print(f"\n[DEBUG RESIST START] Player: {self.id}")
         print(f"  -> Current Reserve: {current_reserve} | Base Max Capacity: {base_max}")
         print(f"  -> Max Reserve (With Buffs): {self.max_size_reserve}")
@@ -786,7 +874,7 @@ class Player:
             print(
                 f"  -> [DEBUG FAILURE] active_boosts count: {len(active_boosts)} | existing_boost_power sum: {existing_boost_power}")
 
-            original_gain, chain_chance = self.execute_growth()
+            original_gain, chain_chance, _ = self.execute_growth()
 
             print(f"  -> [GROWTH RESULT FROM FAILURE] Gained: {original_gain} | Final Chain Chance: {chain_chance}")
             return False, original_gain, chain_chance, existing_boost_power
@@ -814,25 +902,46 @@ class Player:
         return limits
 
     def get_potential_ratios(self):
-        """
-        Returns the percentage (0.0 to 1.0) of used potential
-        for muscle and fat relative to current biological limits.
-        """
         limits = self.get_biological_limits()
         curr_m = self.get_muscle_mass()
         curr_f = self.get_fat_mass()
 
-        # Calculate how far the player is from min (0.0) to max (1.0)
-        # Muscle potential ratio
         m_range = limits['max_m'] - limits['min_m']
         m_ratio = (curr_m - limits['min_m']) / m_range if m_range > 0 else 0.0
 
-        # Fat potential ratio
         f_range = limits['max_f'] - limits['min_f']
         f_ratio = (curr_f - limits['min_f']) / f_range if f_range > 0 else 0.0
 
-        # Clamp values between 0.0 and 1.0 to handle edge cases
-        return max(0.0, min(1.0, m_ratio)), max(0.0, min(1.0, f_ratio))
+        return max(0.0, m_ratio), max(0.0, f_ratio)
+
+    def get_species_muscle_ratio(self) -> float:
+        """Muscle mass compared to a baseline member of this species at the same size (1.0 = 100%)."""
+        base_mass = self.get_base_mass()
+        if base_mass <= 0 or self.body_type is None:
+            return 0.0
+        base_m_frac, _ = get_body_baseline_ratios(self.body_type)
+        ref_muscle = base_mass * base_m_frac
+        return max(0.0, self.get_muscle_mass() / ref_muscle) if ref_muscle > 0 else 0.0
+
+    def get_species_fat_ratio(self) -> float:
+        """Fat mass compared to a baseline member of this species at the same size (1.0 = 100%)."""
+        base_mass = self.get_base_mass()
+        if base_mass <= 0 or self.body_type is None:
+            return 0.0
+        _, base_f_frac = get_body_baseline_ratios(self.body_type)
+        ref_fat = base_mass * base_f_frac
+        return max(0.0, self.get_fat_mass() / ref_fat) if ref_fat > 0 else 0.0
+
+    def get_muscle_limit_ratio(self) -> float:
+        """
+        Returns current muscle mass relative to the body's biological max muscle limit.
+        1.0 == 100% biological limit; values above 1.0 represent hyper-muscle.
+        """
+        limits = self.get_biological_limits()
+        max_m = limits.get('max_m', 0.0)
+        if max_m <= 0:
+            return 0.0
+        return max(0.0, self.get_muscle_mass() / max_m)
 
     def distribute_leftovers_to_stomach(self, proteins, carbohydrates, fats, growth_mass, tier):
         """
@@ -875,96 +984,94 @@ class Player:
             t.metabolic_chyme += chyme_share
 
     def feed(self, proteins, carbohydrates, fats, chyme=0.0, tier=0):
-        torsos = [part for part in self.body.values() if hasattr(part, 'protein_content')]
-        if not torsos:
-            print("[DEBUG feed] No valid torsos found!")
-            return
+        """
+        Digests food into the stomach and, with the Food Grower talent, into growth.
 
+        proteins, carbohydrates, fats: mass of each macronutrient.
+        chyme: mass added straight to the stomach (e.g. from potions).
+        tier: tier of the food; it boosts the growth gained.
+
+        With the talent, matching amounts of all three macronutrients become growth
+        (or size reserve) and chyme, and the remainder is stored as usual. Food Grower
+        experience equals the mass gained after the tier bonus.
+        """
+        # Imported lazily to avoid a circular import with universe.
         from universe import SizeReserveRule
 
-        # Explicit chyme passed to the function (e.g., from potions) goes directly into the stomach
-        if chyme > 0:
-            num_t = len(torsos)
-            for t in torsos:
-                t.add_chyme(chyme / num_t)
+        # Mass of each macronutrient consumed per unit of growth.
+        ratio_protein, ratio_carbs, ratio_fats = 1.0, 1.1, 0.6
 
-        fg_data = self.talents.get("food_grower")
-        fg_tier = getattr(fg_data, "tier", 0) if fg_data is not None else 0
+        torsos = [part for part in self.body.values() if hasattr(part, "protein_content")]
+        if not torsos:
+            print("[DEBUG feed] No valid torsos found!")
+            return 0.0
 
-        if fg_tier <= 0:
-            num_t = len(torsos)
-            for t in torsos:
-                if proteins > 0:
-                    t.add_proteins(proteins / num_t, tier)
-                if carbohydrates > 0:
-                    t.add_carbs(carbohydrates / num_t, tier)
-                if fats > 0:
-                    t.add_fats(fats / num_t, tier)
-            return
+        def talent_tier(name):
+            return getattr(self.talents.get(name), "tier", 0) or 0
 
-        current_rule = self._universe.rules.get("size_reserve", SizeReserveRule.ENABLED)
+        def add_chyme(amount):
+            if amount <= 0:
+                return
+            for torso in torsos:
+                torso.add_chyme(amount / len(torsos))
 
-        size_reserve_active = False
-        if current_rule == SizeReserveRule.ENABLED:
-            size_reserve_active = True
-        elif current_rule == SizeReserveRule.TALENT_REQUIRED:
-            gs_data = self.talents.get("growth_spurt")
-            has_growth_spurt = gs_data is not None and getattr(gs_data, "tier", 0) > 0
-            size_reserve_active = bool(has_growth_spurt)
+        def add_macros(p, c, f):
+            for torso in torsos:
+                if p > 0:
+                    torso.add_proteins(p / len(torsos), tier)
+                if c > 0:
+                    torso.add_carbs(c / len(torsos), tier)
+                if f > 0:
+                    torso.add_fats(f / len(torsos), tier)
 
-        RATIO_P, RATIO_C, RATIO_F = 1.0, 1.1, 0.6
-        chyme_mass_h = 0.0
+        def size_reserve_active():
+            rule = self._universe.rules.get("size_reserve", SizeReserveRule.ENABLED)
+            if rule == SizeReserveRule.ENABLED:
+                return True
+            if rule == SizeReserveRule.TALENT_REQUIRED:
+                return talent_tier("growth_spurt") > 0
+            return False
 
-        units_p = proteins / RATIO_P if proteins > 0 else 0
-        units_c = carbohydrates / RATIO_C if carbohydrates > 0 else 0
-        units_f = fats / RATIO_F if fats > 0 else 0
-
-        growth_units = min(units_p, units_c, units_f)
-
-        if growth_units > 0:
-            used_p = growth_units * RATIO_P
-            used_c = growth_units * RATIO_C
-            used_f = growth_units * RATIO_F
-
-            consumed_base_mass = used_p + used_c + used_f
-
-            if not size_reserve_active:
-                total_mass_gain = consumed_base_mass * fg_tier * (1.0 + tier)
-                self.apply_proportional_growth(total_mass_gain)
+        def apply_growth(mass_gain):
+            """Stores the gain in the size reserve or grows the body, depending on the world rule."""
+            if not size_reserve_active():
+                self.apply_proportional_growth(mass_gain)
+            elif hasattr(self, "add_size_reserve"):
+                self.add_size_reserve(mass_gain)
+            elif hasattr(self, "size_reserve"):
+                self.size_reserve += mass_gain
             else:
-                reserve_mass_gain = consumed_base_mass * fg_tier * (1.0 + tier)
-                if hasattr(self, 'add_size_reserve'):
-                    self.add_size_reserve(reserve_mass_gain)
-                elif hasattr(self, 'size_reserve'):
-                    self.size_reserve += reserve_mass_gain
-                else:
-                    self._size_reserve = getattr(self, '_size_reserve', 0.0) + reserve_mass_gain
+                self._size_reserve = getattr(self, "_size_reserve", 0.0) + mass_gain
 
-            # This is the mass utilized for growth/reserve, which turns into chyme in the stomach
-            chyme_mass_h = consumed_base_mass
+        add_chyme(chyme)
 
-            proteins -= used_p
-            carbohydrates -= used_c
-            fats -= used_f
+        mass_gain = 0.0
+        food_grower_tier = talent_tier("food_grower")
+        if food_grower_tier > 0:
+            # The scarcest macronutrient limits how much growth is possible.
+            growth_units = min(
+                max(proteins, 0) / ratio_protein,
+                max(carbohydrates, 0) / ratio_carbs,
+                max(fats, 0) / ratio_fats,
+            )
+            if growth_units > 0:
+                used_proteins = growth_units * ratio_protein
+                used_carbs = growth_units * ratio_carbs
+                used_fats = growth_units * ratio_fats
+                consumed_mass = used_proteins + used_carbs + used_fats
 
-            # Track experience for growth talents when feeding triggers growth or reserve gain
-            self.add_experience("food_grower", consumed_base_mass)
+                mass_gain = consumed_mass * food_grower_tier * (1.0 + tier)
+                apply_growth(mass_gain)
+                self.add_experience("food_grower", mass_gain)
 
-        # Add only the mass utilized for growth/reserve into the stomach as chyme
-        if chyme_mass_h > 0:
-            num_t = len(torsos)
-            for t in torsos:
-                t.add_chyme(chyme_mass_h / num_t)
+                # The mass converted into growth also passes through the stomach.
+                add_chyme(consumed_mass)
+                proteins -= used_proteins
+                carbohydrates -= used_carbs
+                fats -= used_fats
 
-        # Remaining unused macronutrients normally go into the stomach as building blocks
-        num_t = len(torsos)
-        for t in torsos:
-            if proteins > 0:
-                t.add_proteins(proteins / num_t, tier)
-            if carbohydrates > 0:
-                t.add_carbs(carbohydrates / num_t, tier)
-            if fats > 0:
-                t.add_fats(fats / num_t, tier)
+        add_macros(proteins, carbohydrates, fats)
+        return mass_gain
 
     def grow_from_troves(self, dt: float):
         # Strict typing check: ensure the talent exists before accessing it
@@ -982,7 +1089,7 @@ class Player:
         if troves_kg <= 0 or dt <= 0:
             return
 
-        growth_rate_per_second = 10.0 / (51.0 * 86400.0)
+        growth_rate_per_second = 10.0 / (51.0 * 86400.0) * self.universe.rules.get("hoard_growth_rate", 1.0)
         mass_gain = troves_kg * growth_rate_per_second * dt * tier
 
         if mass_gain <= 0:
@@ -1018,94 +1125,16 @@ class Player:
         # Award experience to hoard_grower based on the mass gained from troves
         self.add_experience("hoard_grower", mass_gain)
 
-    # Ratio for troves to Berries
-    def get_trove_to_berry_rate(self) -> float:
-        base_mass = max(1.0, float(self.get_base_mass() or 0.0))
-        return max(1.0, base_mass ** 0.25)
-
-    def convert_troves_to_berries(self, trove_amount: float) -> float:
-        if trove_amount <= 0 or self.troves <= 0:
-            return 0.0
-        spendable = min(float(trove_amount), float(self.troves))
-        rate = self.get_trove_to_berry_rate()
-        before_berries = self.berries
-        self.berries = before_berries + (spendable / rate)
-        berries_gained = self.berries - before_berries
-        self.troves = self.troves - (berries_gained * rate)
-        return berries_gained
-
-    #This is a small penalty to prevent players from converting all their troves to berries then growing and undoing it essentially to duplicate free money -Rico ;3
-    BERRY_TO_TROVES_TAXES = 0.03
-
-    def convert_berries_to_troves(self, berry_amount: float) -> float:
-        try:
-            berry_amount = float(berry_amount)
-        except (TypeError, ValueError):
-            return 0.0
-
-        if not math.isfinite(berry_amount) or berry_amount <= 0 or self.berries <= 0:
-            return 0.0
-
-        spendable = min(berry_amount, float(self.berries))
-        rate = self.get_trove_to_berry_rate()
-        gross_troves = spendable * rate
-        troves_gained = gross_troves * (1.0 - self.BERRY_TO_TROVES_TAXES)
-
-        self.berries = self.berries - spendable
-        self.troves = self.troves + troves_gained
-        return troves_gained
-
-    def consume_berries_for_blessed_growth(self, berry_amount: float) -> float:
-        tier = self.blessed_tier()
-        if tier <= 0:
-            return 0.0
-
-        try:
-            berry_amount = float(berry_amount)
-        except (TypeError, ValueError):
-            return 0.0
-
-        if not math.isfinite(
-                berry_amount
-        ) or berry_amount <= 0 or self.berries < berry_amount:
-            return 0.0
-
-        # Base-mass-scaled rate (kg per berry), unaffected by muscle mass
-        kg_per_berry = self.get_trove_to_berry_rate()
-        if kg_per_berry <= 0:
-            return 0.0
-
-        # Adjust this tier scaling curve if you want stronger/weaker Blessed bonuses
-        blessed_efficiency = 1.0 + 0.1 * (tier - 1)
-        mass_gain = berry_amount * kg_per_berry * blessed_efficiency
-
-        self.berries -= berry_amount
-        self.apply_proportional_growth(mass_gain)
-        self.add_experience("blessed", mass_gain)
-        return mass_gain
-
     def get_pending_blessed_troves(self) -> float:
         """Safely returns unclaimed Blessed troves (safe for older pickled players)."""
         return max(0.0, float(getattr(self, "pending_blessed_troves", 0.0) or 0.0))
 
     def get_blessed_daily_trove_rate(self) -> float:
-        """Returns passive trove generation per day (in kg) for the player's Blessed tier."""
-        tier = self.blessed_tier()
-        if tier <= 0:
+        """Returns passive trove generation per day (in kg) driven by Bodybuilder fan count."""
+        fans = self.get_bodybuilder_fans()
+        if fans <= 0:
             return 0.0
-
-        total_mass = max(0.0, float(self.get_mass() or 0.0))
-        muscle_mass = max(0.0, float(self.get_muscle_mass() or 0.0))
-        non_muscle_mass = max(0.0, total_mass - muscle_mass)
-
-        # Daily % of mass gained as troves at Tier 1
-        muscle_daily_rate = 0.005  # 0.5% of muscle mass per day
-        other_mass_daily_rate = 0.000025  # 0.0025% of non-muscle mass per day
-
-        return (
-                (muscle_mass * muscle_daily_rate)
-                + (non_muscle_mass * other_mass_daily_rate)
-        ) * tier
+        return fans * self.BODYBUILDER_TROVES_PER_FAN_DAY
 
     BLESSED_STORAGE_CAP_DAYS = 3.0  # Max days of unclaimed Blessed troves
 
@@ -1130,6 +1159,7 @@ class Player:
 
         self.pending_blessed_troves = new_total
         return self.pending_blessed_troves - before
+
     def claim_pending_blessed_troves(self) -> float:
         """Moves all unclaimed Blessed troves into the player's hoard."""
         pending = self.get_pending_blessed_troves()
@@ -1399,14 +1429,7 @@ class Player:
             if rem_time is not None and rem_time <= 0:
                 print(f"Effect expired! Remaining time: {rem_time}")
                 self.remove_effect(e)
-                if not any(
-                        active.effect_type == e.effect_type for active in self.effects
-                ):
-                    promoted = self.promote_queued_effect(e.effect_type)
-                    if promoted is not None:
-                        print(
-                            f"Promoted queued effect {promoted.effect_type.name} (Power: {promoted.power})"
-                        )
+
     def remove_effect(self, e):
         if e in self.effects:
             if e.effect_type.on_expire:
@@ -1427,144 +1450,6 @@ class Player:
                 return True  # Stop immediately after removing the first match
 
         return False  # Return False if no matching effect was found
-
-    def _get_queued_effects(self) -> dict:
-        """Lazily initializes and returns paused lower-tier effects keyed by EffectType."""
-        queued = getattr(self, "queued_effects", None)
-        if queued is None:
-            queued = {}
-            self.queued_effects = queued
-        return queued
-
-    def _queue_paused_effect(
-        self,
-        effect_type,
-        paused_effect: 'effect.Effect',
-        stack_duration: bool = False
-    ):
-        """Stores a paused effect, stacking duration when the same power is already queued."""
-        queued = self._get_queued_effects()
-        bucket = queued.setdefault(effect_type, [])
-
-        if stack_duration:
-            same_tier = next(
-                (e for e in bucket if e.power == paused_effect.power),
-                None
-            )
-            if same_tier is not None:
-                if same_tier.duration is None or paused_effect.duration is None:
-                    same_tier.duration = None
-                else:
-                    same_tier.duration += paused_effect.duration
-                return same_tier
-
-        bucket.append(paused_effect)
-        return paused_effect
-
-    def promote_queued_effect(self, effect_type) -> 'effect.Effect | None':
-        """Activates the highest-power paused effect for effect_type once the active one expires."""
-        queued = getattr(self, "queued_effects", None)
-        if not queued:
-            return None
-
-        bucket = queued.get(effect_type)
-        if not bucket:
-            return None
-
-        best_index = max(range(len(bucket)), key=lambda i: bucket[i].power)
-        next_effect = bucket.pop(best_index)
-        if not bucket:
-            del queued[effect_type]
-
-        self.effects.append(next_effect)
-        base_effect_type = (
-            effect_type.effect_type if hasattr(
-                effect_type,
-                'effect_type'
-            ) else effect_type
-        )
-        if base_effect_type.on_apply:
-            base_effect_type.on_apply(self, next_effect)
-        return next_effect
-
-    def add_stacked_potion_effect(
-        self, effect_type, duration: float | None, power: float | None = None,
-        creator_id=None
-    ) -> tuple[str, float | None]:
-        """
-        Applies a reworked potion effect with linear duration stacking per tier.
-        Stronger tiers pause weaker active tiers in queued_effects until they expire.
-        Weaker tiers wait (and stack) in queued_effects behind stronger active tiers.
-        Returns (status, total_duration_seconds): 'applied', 'stacked', 'replaced', or 'queued'.
-        """
-        base_effect_type = (
-            effect_type.effect_type if hasattr(
-                effect_type,
-                'effect_type'
-            ) else effect_type
-        )
-        default_p = getattr(base_effect_type, 'default_power', 1.0)
-        target_power = float(power if power is not None else default_p)
-
-        existing_effect = next(
-            (e for e in self.effects if e.effect_type == base_effect_type),
-            None
-        )
-
-        if existing_effect is None:
-            new_effect = effect.Effect(
-                effect_type=base_effect_type,
-                power=target_power,
-                duration=duration,
-                creator_id=creator_id
-            )
-            self.effects.append(new_effect)
-            if base_effect_type.on_apply:
-                base_effect_type.on_apply(self, new_effect)
-            return ("applied", new_effect.duration)
-
-        existing_power = float(existing_effect.power)
-
-        if existing_power == target_power:
-            if existing_effect.duration is None or duration is None:
-                existing_effect.duration = None
-            else:
-                existing_effect.duration += duration
-            return ("stacked", existing_effect.duration)
-
-        if target_power > existing_power:
-            if base_effect_type.on_expire:
-                base_effect_type.on_expire(self, existing_effect)
-            self.effects.remove(existing_effect)
-            self._queue_paused_effect(
-                base_effect_type,
-                existing_effect,
-                stack_duration=True
-            )
-
-            new_effect = effect.Effect(
-                effect_type=base_effect_type,
-                power=target_power,
-                duration=duration,
-                creator_id=creator_id
-            )
-            self.effects.append(new_effect)
-            if base_effect_type.on_apply:
-                base_effect_type.on_apply(self, new_effect)
-            return ("replaced", new_effect.duration)
-
-        paused_effect = effect.Effect(
-            effect_type=base_effect_type,
-            power=target_power,
-            duration=duration,
-            creator_id=creator_id
-        )
-        entry = self._queue_paused_effect(
-            base_effect_type,
-            paused_effect,
-            stack_duration=True
-        )
-        return ("queued", entry.duration)
 
     def add_effect(self, effect_type, power=None, duration=None, creator_id=None):
         """

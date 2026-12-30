@@ -13,12 +13,23 @@
     "protein powder": {
         "name": "Protein powder",
         "art": "",
-        "meal_type": "",
+        "meal_type": "breakfast",
         "p": 80.0,
         "c": 5.0,
         "f": 2.0,
-        "e": "🥛💪",
+        "e": "🥤",
         "min_mass": 0.0,
-        "max_mass": 10000.0
+        "max_mass": 5.0
+    },
+    "protein powdeer": {
+        "name": "Protein powder",
+        "art": "",
+        "meal_type": "breakfast",
+        "p": 80.0,
+        "c": 5.0,
+        "f": 2.0,
+        "e": "🥤",
+        "min_mass": 0.0,
+        "max_mass": 5.0
     }
 }

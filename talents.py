@@ -117,7 +117,9 @@ class TalentTree:
         for other_id, other_tier in current_tiers.items():
             if other_id == talent_id or other_tier <= 0:
                 continue
-            other_talent = self.talents[other_id]
+            other_talent = self.talents.get(other_id)
+            if other_talent is None:
+                continue
             if not other_talent.prerequisites:
                 continue
             if not self.meets_prerequisites(hypothetical_tiers, other_id, other_tier):
@@ -159,15 +161,13 @@ talent_tree.register_talent(Talent(
     name="Hoard Grower",
     description="Grow passively from the troves in your hoard",
     max_tier=3,
-    incompatible=["blessed"]
 ))
-# 4. Blessed (Yay new talents -Rico)
+# 4. Bodybuilder (Yay new talents -Rico)
 talent_tree.register_talent(Talent(
-    talent_id="blessed",
-    name="Blessed",
-    description="The tree blesses you, gain passive trove and the ability to offer berries to the tree!",
+    talent_id="bodybuilder",
+    name="Bodybuilder",
+    description="Grow your muscles to grow bigger! Become huge and watch the fans flock to you!",
     max_tier=3,
-    incompatible=["hoard_grower"]
 ))
 
 # 5. Growth Spurt (requires at least tier 1 of either Food Grower or Hoard Grower)
@@ -176,6 +176,6 @@ talent_tree.register_talent(Talent(
     name="Growth Spurt",
     description="Hold back your growth only to grow even bigger in an explosive growth spurt",
     max_tier=1,
-    prerequisites=[("food_grower", 1), ("hoard_grower", 1), ("blessed", 1)],
+    prerequisites=[("food_grower", 1), ("hoard_grower", 1), ("bodybuilder", 1)],
     req_type=RequirementType.ONE_OF
 ))

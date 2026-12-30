@@ -1,14 +1,25 @@
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Logged in as The Vanguard Tree of Growth
-[2026-12-28 12:35:08] [INFO    ] discord_bot: discord.py API version: 2.7.1
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Python version: 3.13.14
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Running on: Windows 11 (nt)
-[2026-12-28 12:35:08] [INFO    ] discord_bot: -------------------
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'clockwork'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'fun'
-[2026-12-28 12:35:08] [ERROR   ] discord_bot: Failed to load extension game
-ExtensionFailed: Extension 'cogs.game' raised an error: FileNotFoundError: [Errno 2] No such file or directory: '../authors.yaml'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'general'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'memory'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'moderation'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'owner'
-[2026-12-28 12:35:08] [INFO    ] discord_bot: Loaded extension 'template'
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Logged in as The Vanguard Tree of Growth
+[2026-12-30 12:26:18] [INFO    ] discord_bot: discord.py API version: 2.7.1
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Python version: 3.13.14
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Running on: Windows 11 (nt)
+[2026-12-30 12:26:18] [INFO    ] discord_bot: -------------------
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Loaded extension 'clockwork'
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Loaded extension 'fun'
+[2026-12-30 12:26:18] [INFO    ] discord_bot: Loaded extension 'game'
+[2026-12-30 12:26:19] [INFO    ] discord_bot: Loaded extension 'general'
+[2026-12-30 12:26:19] [INFO    ] discord_bot: Loaded extension 'memory'
+[2026-12-30 12:26:19] [INFO    ] discord_bot: Loaded extension 'moderation'
+[2026-12-30 12:26:19] [INFO    ] discord_bot: Loaded extension 'owner'
+[2026-12-30 12:26:19] [INFO    ] discord_bot: Loaded extension 'template'
+[2026-12-30 12:26:22] [INFO    ] discord_bot: Executed size command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:28:11] [INFO    ] discord_bot: Executed cook command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:28:23] [INFO    ] discord_bot: Executed size command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:28:26] [INFO    ] discord_bot: Executed workout command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:28:35] [INFO    ] discord_bot: Executed workout command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:28:43] [INFO    ] discord_bot: Executed size command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:06] [INFO    ] discord_bot: Executed reset_character command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:12] [INFO    ] discord_bot: Executed size command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:15] [INFO    ] discord_bot: Executed cook command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:26] [INFO    ] discord_bot: Executed cook command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:40] [INFO    ] discord_bot: Executed workout command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
+[2026-12-30 12:29:46] [INFO    ] discord_bot: Executed size command in Tree of Growth Testing (ID: 1043598037672542228) by eggwoken (ID: 440169965291569153) 
