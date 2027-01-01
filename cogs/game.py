@@ -2649,7 +2649,7 @@ class MealCachePaginator(discord.ui.View):
 
         field_value = "\n\n".join(lines)
 
-        # Safety fallback to prevent exceeding Discord's 1024 character limit per field
+        # Safety fallback to prevent exceeding Discord's 1024-character limit per field
         if len(field_value) > 1024:
             field_value = field_value[:1021] + "..."
 
@@ -2928,35 +2928,47 @@ class Game(commands.Cog, name="game"):
         await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="experience", description="Checks your current level and experience progress.")
+    @app_commands.describe(user="The user whose experience progress you want to see")
     @require_player(allow_trapped=True, allow_overfilled=True)
-    async def experience_command(self, ctx: commands.Context):
-        """Displays the player's talent level and experience progression."""
-        # Retrieve the player profile associated with the context
-        grower = util.get_player_from_ctx(ctx)
+    async def experience_command(self, ctx: commands.Context, user: Member = None):
+        target_user = user or ctx.author
+        caller = util.get_player_from_ctx(ctx)
 
-        # Gather level and experience metrics
+        grower = (
+            caller
+            if user is None
+            else util.get_player_from_member(ctx, target_user)
+        )
+
+        if grower is None:
+            await ctx.send(
+                f"{target_user.display_name} is not a registered player.",
+                ephemeral=True,
+            )
+            return
+
         current_level = grower.level
         current_exp = grower.experience
         exp_to_next = grower.get_exp_required_for_next_level()
-        exp_percent = (current_exp / exp_to_next) * 100
+        exp_ratio = current_exp / exp_to_next if exp_to_next else 0.0
 
-        # Format values nicely (using utility formatting if available, or standard string representation)
-        formatted_exp = f"{current_exp:.0f}" if isinstance(current_exp, float) else f"{current_exp:,}"
-        formatted_next = f"{exp_to_next:.0f}" if isinstance(exp_to_next, float) else f"{exp_to_next:,}"
-        formatted_exp_percentage = f"{exp_percent:.0f}%"
+        formatted_exp = util.format_quantity(current_exp * ureg.liter, caller.units)
+        formatted_next = util.format_quantity(exp_to_next * ureg.liter, caller.units)
 
-        # Build an embed displaying the user's level and experience status
+        bar_length = 10
+        filled = max(0, min(bar_length, round(exp_ratio * bar_length)))
+        exp_bar = "🟩" * filled + "⬛" * (bar_length - filled)
+
         embed = discord.Embed(
-            title="✨ Experience",
+            title=f"✨ Experience - {target_user.display_name}",
             description=(
-                f"Talent level: **{current_level}**\n"
-                f"Exp: **{formatted_exp} / {formatted_next}**\n"
-                f"Exp%: **{formatted_exp_percentage} / 100%**"
+                f"**Talent level:** {current_level}\n"
+                f"**Exp:** {formatted_exp} / {formatted_next}\n"
+                f"**Progress:** {exp_bar} **{exp_ratio:.0%}**"
             ),
-            color=0x3498db
+            color=0x3498db,
         )
 
-        # Send the embed to the channel
         await ctx.send(embed=embed)
 
     @commands.hybrid_command(name="talents", description="View and unlock your talents.")
