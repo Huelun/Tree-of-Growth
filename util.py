@@ -559,7 +559,7 @@ def get_player_from_id(source, grower_id):
     return this_universe.get_player_by_id(grower_id)
 
 
-def get_player_from_member(source, member: 'discord.Member') -> 'player.Player':
+def get_player_from_member(source, member: 'discord.Member') -> 'player.Player | None':
     """
     Retrieves a player based on a Discord Member object.
 
